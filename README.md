@@ -1,28 +1,37 @@
 # Lantern
 
-> ### Current release: v0.70.1 — stable since v0.60.0
+> ### Current release: v0.71.0 — stable since v0.60.0
 >
 > The REST API and database schema are considered stable. Breaking changes will come
 > with a major version bump and upgrade notes. Pinning a version tag rather than
 > `latest` is still the recommendation for anything you depend on, and
 > [backups](docs/BACKUP.md) are still a good idea.
 >
-> **v0.70.0 adds multi-user accounts.** Lantern used to hold exactly one operator;
-> it now has accounts with three roles — **owner** (runs the install and manages
-> accounts), **admin** (everything except accounts), and **viewer** (read-only, and
-> with no access to backups, webhook URLs, config export or the audit log). An
-> existing single operator becomes the owner automatically on first boot; nothing
-> to do on upgrade. See [Users & roles](docs/CONFIG.md#users--roles).
+> **v0.71.0 is a security release.** A full audit of the auth surface found, among
+> others, two bugs worth upgrading promptly for: `LANTERN_AUTH_USER` set *without*
+> `LANTERN_AUTH_PASS` authenticated any caller as **owner** while looking correctly
+> locked, and a per-service API token could delete any *other* service. Webhook URLs
+> also leaked through delivery error messages. See the
+> [changelog](CHANGELOG.md) for the full list.
+>
+> **One upgrade note:** Lantern now refuses to start when `LANTERN_AUTH_USER` is set
+> with no `LANTERN_AUTH_PASS`, rather than serving a gate that opens for anyone. If
+> your container stops on upgrade saying so, set a password or unset the username.
+>
+> Since v0.70.0: multi-user accounts with **owner/admin/viewer** roles. An existing
+> single operator becomes the owner automatically on first boot; nothing to do on
+> upgrade. See [Users & roles](docs/CONFIG.md#users--roles).
 >
 > Also since v0.62: worst-status **group rollups**, an **admin audit log**,
 > **notification quiet hours** (mute or batch into a digest), and **status page
 > branding** with a matching [custom-domain guide](docs/CUSTOM_DOMAIN.md).
 >
 > **On exposure:** Lantern is built for a home or private network. It ships with a
-> sign-in gate, roles, per-request timeouts, and a deliberately small anonymous surface,
-> but it is not a hardened public-internet service — there is no rate limiting beyond the
-> login throttle, and no WAF. If you put it on the open internet, put a reverse proxy with
-> TLS in front of it and turn sign-in on. Bug reports and issues are very welcome.
+> sign-in gate, roles, per-request timeouts, throttled sign-in on every credential
+> path, and a deliberately small anonymous surface — but it is not a hardened
+> public-internet service: there is no general request rate limiting, and no WAF. If
+> you put it on the open internet, put a reverse proxy with TLS in front of it and
+> turn sign-in on. Bug reports and issues are very welcome.
 
 Lantern is a lightweight status dashboard and monitoring server built in Go. It provides a single-page application (SPA) UI with dark/light themes, native Docker container discovery, a push-based "heartbeat" API, and optional active checks for tracking service uptimes, downtimes, and maintenance windows in real time.
 
@@ -108,7 +117,7 @@ The easiest way to get started is with Docker Compose.
 ```yaml
 services:
   lantern:
-    image: ghcr.io/manasvinyadav/lantern:v0.70.1
+    image: ghcr.io/manasvinyadav/lantern:v0.71.0
     container_name: lantern
     restart: unless-stopped
     ports:
@@ -170,7 +179,7 @@ services:
       - socket-proxy
 
   lantern:
-    image: ghcr.io/manasvinyadav/lantern:v0.70.1
+    image: ghcr.io/manasvinyadav/lantern:v0.71.0
     container_name: lantern
     restart: unless-stopped
     ports:

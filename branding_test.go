@@ -135,7 +135,7 @@ func TestScopedTokenCannotChangeBranding(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut, "/api/branding", bytes.NewReader(raw))
 	req.Header.Set("Authorization", "Bearer scoped-token")
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, handlePutBranding(db)).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), handlePutBranding(db)).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("scoped token PUT branding = %d, want 403", rec.Code)
 	}

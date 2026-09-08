@@ -86,12 +86,21 @@ type rawEvent struct {
 
 // fetchEvents returns all status_events for a service from 'since' onward,
 // ordered by timestamp ascending.
+// maxUptimeWindowEvents bounds one uptime/incident computation. A service
+// checked every 10s for 30 days is ~260k rows, and fetchEvents feeds two
+// always-anonymous routes (/api/public/services/{name}/uptime and the status
+// page's own load), so an unbounded read was a memory-exhaustion lever anyone
+// could pull, repeatedly. Well above any real retention window at a sane
+// interval; a service past it degrades to computing over its most recent
+// events rather than failing.
+const maxUptimeWindowEvents = 50000
+
 func fetchEvents(db *sql.DB, name string, since time.Time) ([]rawEvent, error) {
 	rows, err := db.Query(
 		`SELECT status, COALESCE(message,''), timestamp FROM status_events
 		 WHERE service_name = ? AND timestamp >= ?
-		 ORDER BY timestamp ASC`,
-		name, since.Format(time.RFC3339))
+		 ORDER BY timestamp ASC LIMIT ?`,
+		name, since.Format(time.RFC3339), maxUptimeWindowEvents)
 	if err != nil {
 		return nil, err
 	}

@@ -89,6 +89,16 @@ func roleAllows(role string, r *http.Request) bool {
 	case roleAdmin:
 		return !isOwnerOnlyEndpoint(r)
 	case roleViewer:
+		// Changing your own password is every role's business, including a
+		// viewer's — isOwnerOnlyEndpoint's comment says so. But the viewer
+		// gate reuses isAdminOnlyEndpoint, which lists /api/auth/credentials
+		// (rightly: a scoped token must not rewrite an account), so a viewer
+		// could not rotate their own password at all. Carve it back out.
+		// handlePutCredentials still re-checks the current password and only
+		// ever changes the caller's own account.
+		if r.Method == http.MethodPut && r.URL.Path == "/api/auth/credentials" {
+			return true
+		}
 		// Read-only, and not even read on the routes that hand back
 		// installation-wide secrets — isAdminOnlyEndpoint is already exactly
 		// that set (backup, webhook URLs, config export/import, audit log,

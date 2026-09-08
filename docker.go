@@ -151,7 +151,12 @@ func resolveDockerHost() (*dockerTarget, error) {
 		return nil, fmt.Errorf("DOCKER_HOST %q has no host component", host)
 	}
 
-	tlsVerify := os.Getenv("DOCKER_TLS_VERIFY") == "1"
+	// Docker's own clients treat DOCKER_TLS_VERIFY as set-or-unset, not as a
+	// boolean — the CLI enables TLS for any non-empty value. Matching "1"
+	// exactly meant the documented `DOCKER_TLS_VERIFY=true` silently fell
+	// through to plaintext HTTP with no client certificate, so discovery just
+	// stopped working against a TLS daemon with nothing to explain why.
+	tlsVerify := os.Getenv("DOCKER_TLS_VERIFY") != ""
 	certPath := os.Getenv("DOCKER_CERT_PATH")
 
 	var transport http.RoundTripper

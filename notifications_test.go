@@ -330,8 +330,60 @@ func TestScopedTokenCannotChangeGlobalNotificationSchedule(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut, "/api/notifications/schedule", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer scoped-token")
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, handlePutNotificationSchedule(db)).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), handlePutNotificationSchedule(db)).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("scoped token PUT schedule = %d, want 403", rec.Code)
+	}
+}
+
+// A "mute" window drops the down alert, but shouldNotify has no memory of
+// delivery — so the recovery, landing after the window closed, used to fire
+// on its own. The operator's only word on the whole episode was a green
+// "recovered" for an outage they were never told about, and the down edge
+// could never fire again for that episode.
+func TestRecoveryIsSuppressedWhenItsOutageWasMuted(t *testing.T) {
+	db := newTestDB(t)
+	// Quiet hours 22:00–08:00 UTC, mute.
+	setSchedule(t, db, true, 22*60, 8*60, "mute")
+
+	const svc = "api"
+	// The episode: one down, then the second consecutive down that is the
+	// alerting edge — both inside the window — then the recovery outside it.
+	seed := func(status string, at time.Time) {
+		mustExec(t, db,
+			`INSERT INTO status_events (service_name, status, message, timestamp) VALUES (?,?,'',?)`,
+			svc, status, at.Format(time.RFC3339))
+	}
+	seed("up", atUTC(21, 50))
+	seed("down", atUTC(22, 5))
+	seed("down", atUTC(22, 6)) // <- the muted alert
+	seed("up", atUTC(9, 0))    // <- the recovery, after the window
+
+	if !downEdgeWasMuted(db, svc) {
+		t.Error("downEdgeWasMuted = false; the outage's alerting edge was inside a mute window")
+	}
+}
+
+// The mirror case: an outage whose alert was actually delivered must still
+// produce its recovery notice. Erring toward silence here would be worse than
+// the bug being fixed.
+func TestRecoveryStillFiresWhenItsOutageWasAnnounced(t *testing.T) {
+	db := newTestDB(t)
+	setSchedule(t, db, true, 22*60, 8*60, "mute")
+
+	const svc = "api"
+	seed := func(status string, at time.Time) {
+		mustExec(t, db,
+			`INSERT INTO status_events (service_name, status, message, timestamp) VALUES (?,?,'',?)`,
+			svc, status, at.Format(time.RFC3339))
+	}
+	// Whole episode in daylight, well outside the quiet window.
+	seed("up", atUTC(12, 0))
+	seed("down", atUTC(12, 5))
+	seed("down", atUTC(12, 6))
+	seed("up", atUTC(12, 30))
+
+	if downEdgeWasMuted(db, svc) {
+		t.Error("downEdgeWasMuted = true for an outage that alerted normally")
 	}
 }

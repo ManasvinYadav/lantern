@@ -9,6 +9,180 @@ good idea.
 
 ---
 
+## v0.71.0 — Security audit: auth, scoped tokens and secret handling
+
+A full audit of the auth surface, the API gates, the frontend and the
+background workers. Six of the findings are security bugs, two of them serious
+enough to warrant upgrading promptly.
+
+### Security
+
+- **`LANTERN_AUTH_USER` set without `LANTERN_AUTH_PASS` authenticated anyone as
+  owner.** `subtle.ConstantTimeCompare` returns 1 for two empty slices, and auth
+  was enabled by the username alone, so an install configured this way answered
+  401 to anonymous callers — looking correctly locked, and logging `auth=true` —
+  while `curl -u admin:` walked in with the **owner** role. The username is
+  usually the documented one.
+
+  Lantern now **refuses to start** on that combination rather than serving a
+  gate that opens for anyone. If your container stops on upgrade with a message
+  about `LANTERN_AUTH_PASS`, that is this: set a password, or unset
+  `LANTERN_AUTH_USER`. The middleware refuses an empty stored password
+  independently, as a second lock.
+
+- **A per-service API token could delete any other service.** `handleDeleteService`
+  never checked the token's scope, and the middleware's scoped-token gate was a
+  deny-list (`isAdminOnlyEndpoint`) that did not name it. A token minted for
+  `webapp` could `DELETE /api/services/database` and take every row of it — the
+  history, the monitor, the alert routes, the other service's own API tokens —
+  in one irreversible transaction. Nine per-service handlers re-checked the
+  scope by hand; the destructive one did not.
+
+  The gate is now an **allow-list applied once in the middleware**: a scoped
+  token may reach `POST /api/status`, `POST /api/diagnostics`, and
+  `/api/services/<its own service>/…`, and nothing else. A route added later is
+  closed until someone opens it deliberately. The same fix closes a scoped
+  token's access to the installation-wide announcement banner, the global
+  diagnostics list and the cross-service activity feed.
+
+- **Webhook URLs leaked through delivery errors.** A webhook URL *is* the
+  credential — which is why `GET /api/webhooks` is admin-only and config export
+  redacts it. But `net/url` formats a transport failure as `Post "<full URL>":
+  …`, and that string was stored verbatim in `webhook_deliveries.error` and
+  written to the process log. One DNS blip or refused connection put a Discord
+  webhook token or a Telegram bot token where `GET /api/webhooks/deliveries`
+  and `GET /api/activity` would serve it — to a **viewer**, to any **scoped
+  service token**, and **anonymously** on a `LANTERN_AUTH_TOKEN` install, since
+  neither route was named in either gate.
+
+  Transport errors are now redacted to the operation and the cause, and both
+  webhook routes are matched by prefix so `/deliveries` is covered.
+
+- **Basic Auth was never throttled and never audited.** The five-failure lockout
+  only ever guarded `POST /api/auth/login`, so `curl -u admin:guess` against any
+  gated endpoint could try passwords at full speed and leave nothing behind. It
+  now shares the same per-address throttle as the login route — a lockout earned
+  on either applies to both — and failures are recorded in the audit log.
+
+  Note the consequence for automation: a locked-out address is refused even with
+  correct credentials, for the 15-minute window, which is the throttle's existing
+  documented posture. `LANTERN_AUTH_TOKEN` is resolved *before* Basic Auth and is
+  unaffected — it remains the right credential for scripts and CI.
+
+- **`/api/services/{name}/metadata` was anonymous in token mode.** It returns the
+  container image and tag, internal IP, network name, published ports and host
+  mount paths — the same class of data the `/docker/*` guard exists for. Now
+  protected.
+
+- **CORS was `*` across the whole API.** On the default install — no
+  `LANTERN_AUTH_USER`, no `LANTERN_AUTH_TOKEN`, the documented out-of-the-box
+  state — any web page the operator visited could read and drive their Lantern
+  from the browser: the service inventory, container metadata, monitor config,
+  `DELETE`. `SameSite=Strict` stops the cookie riding along, but an install with
+  no credentials has no cookie to need.
+
+  The wildcard is now scoped to the surface that wants it — `/api/public/*`,
+  `/api/badge/*`, `/metrics` — and everything else is same-origin unless you
+  name an origin in the new **`LANTERN_ALLOWED_ORIGINS`**.
+
+- **An anonymous WebSocket client could exhaust memory.** `/api/public/ws` is
+  open in every mode, and gorilla's read limit is opt-in, so a client could
+  stream one unbounded message until the process was OOM-killed. Capped at 512
+  bytes; clients send only control frames.
+
+- **A viewer could not change their own password.** The viewer gate reused
+  `isAdminOnlyEndpoint`, which rightly lists `/api/auth/credentials` to keep
+  scoped tokens off it — and wrongly caught viewers with it. Every role may
+  rotate their own password again.
+
+### Fixed
+
+- **`LANTERN_RETENTION_DAYS=0` erased all history, hourly.** "0 means keep
+  forever" is a common enough assumption that this arrived as silent, total data
+  loss; a negative value produced an invalid SQLite modifier and silently
+  disabled retention instead. Both are now refused, with a log line, in favour
+  of the 30-day default.
+
+- **Quiet hours "mute" announced recoveries for outages it had silenced.** The
+  dampener reasons from the last two rows of `status_events`, so it knew an
+  alert had *fired*, never whether one was *delivered*. A service that went down
+  inside a mute window and recovered outside it produced exactly one message —
+  a green "recovered" for an outage nobody was told about — and the down edge
+  could never fire again for that episode. A recovery whose outage was muted is
+  now suppressed with it.
+
+- **A certificate that expired less than 24 hours ago was reported "critical",
+  not "expired".** `int()` truncates toward zero, so eight hours past expiry
+  computed as 0 days remaining. The service was degraded rather than down for
+  the whole first day of expiry — the day every browser has already stopped
+  trusting it.
+
+- **One awkward service name could break `/metrics` entirely.** Label values
+  were written with Go's `%q`, which emits `\x07` and `\u00e9` escapes that the
+  Prometheus exposition format does not define. One such name made the whole
+  page unparseable, taking every other service's metrics with it.
+
+- **Badge labels were truncated by bytes.** A name whose 40-byte boundary fell
+  mid-character produced invalid UTF-8 and an SVG that would not render; badge
+  width was also measured in bytes, sizing the image for a longer string than
+  it drew. Both now count runes.
+
+- **A future timestamp pinned a service permanently fresh.** `POST /api/status`
+  accepted any RFC 3339 value, so a reporter with a broken clock — or a year of
+  9999 — was never marked stale and never aged out of an uptime window.
+  Timestamps beyond a five-minute skew allowance now fall back to now.
+
+- **`DOCKER_TLS_VERIFY=true` silently fell back to plaintext.** Docker's own
+  clients treat the variable as set-or-unset; Lantern matched `"1"` exactly, so
+  the documented spelling quietly disabled TLS and discovery just stopped
+  working with nothing to explain why.
+
+- **Status messages could carry a spreadsheet formula into a CSV export.** A
+  message is whatever the reporter sent, and Excel executes a cell beginning
+  `=`, `+`, `-` or `@` on open — in the operator's own download.
+
+- **Uptime and incident computation read a service's whole window unbounded.**
+  It feeds two always-anonymous routes, which made it a memory lever anyone
+  could pull repeatedly. Capped at 50,000 events per computation.
+
+- **Webhook URLs are validated when saved.** Scheme must be `http` or `https`,
+  which stops `file://` and protocol-confusion targets. Private and loopback
+  addresses stay allowed on purpose — a self-hosted Gotify on a LAN address is
+  the normal homelab setup, not an attack.
+
+### Fixed — dashboard
+
+- **Opening Settings on a token-mode install blanked the webhook fields, and
+  one click on Save Webhooks deleted every configured URL.** The load used a
+  bare `fetch`, so the admin-only `GET` 401'd, the error was swallowed, and four
+  empty inputs were committed over the stored credentials. It now sends the
+  token, says so when the read fails, and disables saving until a read succeeds.
+  A viewer hit the same path via the role gate.
+
+- **Download Backup opened a tab reading "Unauthorized"** while the dashboard
+  reported the backup was running — a new tab cannot carry the bearer header.
+  It is now fetched and saved directly, and reports failures.
+
+- **Enabling sign-in on a token-mode install could not be completed from the
+  UI**, for the same reason: `PUT /api/auth/credentials` is exactly the route
+  that requires the admin token in that mode, and the request did not send it.
+
+- **Signing out left the admin bearer token in `localStorage`**, so the next
+  person to open the dashboard in that browser was still a full admin.
+
+- **Viewers were shown the whole admin UI.** Only the Users tab was gated, so a
+  viewer got webhook, monitor, branding and announcement forms whose every
+  button answers 403. The tabs they cannot use are hidden. This is chrome, not
+  the gate — `roleAllows` in the middleware remains the boundary.
+
+### Added
+
+- **`LANTERN_ALLOWED_ORIGINS`** — comma-separated origins allowed to reach the
+  gated API cross-origin, mirroring `LANTERN_WS_ALLOWED_ORIGINS`. Empty (the
+  default) means same-origin only.
+
+---
+
 ## v0.70.1 — Startup log said auth was off while it was on
 
 ### Fixed

@@ -72,7 +72,7 @@ func TestAuthIsOffWhenNoCredentialsExist(t *testing.T) {
 	cfg := &Config{}
 	for _, path := range []string{"/api/services", "/ws", "/api/webhooks", "/"} {
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s = %d, want 200 while auth is unconfigured", path, rec.Code)
 		}
@@ -183,7 +183,7 @@ func TestGatedServerStillServesStatusAndPublicAPI(t *testing.T) {
 	if !authRequired() {
 		t.Fatal("gate is not active")
 	}
-	h := authMiddleware(db, cfg, okHandler())
+	h := authMiddleware(db, cfg, newLoginThrottle(), okHandler())
 
 	open := []string{"/", "/status", "/api/public/services", "/api/badge/x.svg", "/metrics",
 		"/api/auth/session", "/api/health", "/api/docs"}
@@ -241,7 +241,7 @@ func TestLoginSucceedsAndCookieAuthenticatesGatedRoutes(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s with session = %d, want 200", p, rec.Code)
 		}
@@ -311,7 +311,7 @@ func TestLogoutRevokesTheSession(t *testing.T) {
 	after := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	after.AddCookie(cookie)
 	arec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(arec, after)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(arec, after)
 	if arec.Code != http.StatusUnauthorized {
 		t.Errorf("GET /api/services after logout = %d, want 401", arec.Code)
 	}
@@ -423,7 +423,7 @@ func TestCredentialsUpdateChangesBothAndRotatesSessions(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	req.AddCookie(stale)
 	srec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(srec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(srec, req)
 	if srec.Code != http.StatusUnauthorized {
 		t.Errorf("stale session after credential change = %d, want 401", srec.Code)
 	}
@@ -441,7 +441,7 @@ func TestCredentialsUpdateChangesBothAndRotatesSessions(t *testing.T) {
 	freq := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	freq.AddCookie(fresh)
 	frec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(frec, freq)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(frec, freq)
 	if frec.Code != http.StatusOK {
 		t.Errorf("re-issued session = %d, want 200", frec.Code)
 	}
@@ -523,7 +523,7 @@ func TestBearerAdminTokenStillWorksUnderTheGate(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	req.Header.Set("Authorization", "Bearer a-long-admin-token")
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Errorf("admin bearer token = %d, want 200", rec.Code)
 	}
@@ -531,7 +531,7 @@ func TestBearerAdminTokenStillWorksUnderTheGate(t *testing.T) {
 	bad := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	bad.Header.Set("Authorization", "Bearer a-long-admin-toke")
 	brec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(brec, bad)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(brec, bad)
 	if brec.Code != http.StatusUnauthorized {
 		t.Errorf("near-miss bearer token = %d, want 401", brec.Code)
 	}
@@ -554,7 +554,7 @@ func TestScopedApiTokenStillResolvesUnderTheGate(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/status", nil)
 	req.Header.Set("Authorization", "Bearer scoped-token")
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, h).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), h).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("scoped token = %d, want 200", rec.Code)
@@ -570,7 +570,7 @@ func TestBasicAuthValidatesAgainstTheStore(t *testing.T) {
 	ok := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	ok.SetBasicAuth("admin", "correct-horse")
 	orec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(orec, ok)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(orec, ok)
 	if orec.Code != http.StatusOK {
 		t.Errorf("basic auth with stored credentials = %d, want 200", orec.Code)
 	}
@@ -582,7 +582,7 @@ func TestBasicAuthValidatesAgainstTheStore(t *testing.T) {
 	stale := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 	stale.SetBasicAuth("admin", "correct-horse")
 	srec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(srec, stale)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(srec, stale)
 	if srec.Code != http.StatusUnauthorized {
 		t.Errorf("basic auth with the pre-change password = %d, want 401", srec.Code)
 	}
@@ -657,7 +657,7 @@ func tokenModeMiddleware(t *testing.T) http.Handler {
 	if authRequired() {
 		t.Fatal("token-mode fixture unexpectedly has stored credentials")
 	}
-	return authMiddleware(db, &Config{AuthToken: "super-secret-admin-token"}, okHandler())
+	return authMiddleware(db, &Config{AuthToken: "super-secret-admin-token"}, newLoginThrottle(), okHandler())
 }
 
 func TestTokenModeGatesCredentialChange(t *testing.T) {
@@ -732,7 +732,7 @@ func TestScopedApiTokenCannotReachAdminOnlyEndpoints(t *testing.T) {
 		req := httptest.NewRequest(p.method, p.path, nil)
 		req.Header.Set("Authorization", "Bearer scoped-token")
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("%s %s with a scoped token = %d, want 403", p.method, p.path, rec.Code)
 		}
@@ -744,7 +744,7 @@ func TestScopedApiTokenCannotReachAdminOnlyEndpoints(t *testing.T) {
 		req := httptest.NewRequest(p.method, p.path, nil)
 		req.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s %s with the admin token = %d, want 200", p.method, p.path, rec.Code)
 		}

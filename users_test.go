@@ -35,7 +35,7 @@ func asRole(t *testing.T, db *sql.DB, cfg *Config, role, method, path string) in
 	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(`{}`)))
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 	return rec.Code
 }
 
@@ -115,7 +115,7 @@ func TestAdminApiTokenCannotManageUsers(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/users", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", "Bearer env-admin-token")
 	rec := httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("admin token POST /api/admin/users = %d, want 403", rec.Code)
 	}
@@ -124,7 +124,7 @@ func TestAdminApiTokenCannotManageUsers(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/backup", nil)
 	req.Header.Set("Authorization", "Bearer env-admin-token")
 	rec = httptest.NewRecorder()
-	authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+	authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin token GET /api/backup = %d, want 200", rec.Code)
 	}
@@ -243,7 +243,7 @@ func TestDisablingAUserKillsTheirSessionImmediately(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/services", nil)
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 		return rec.Code
 	}
 	if probe() != http.StatusOK {
@@ -271,7 +271,7 @@ func TestDemotionTakesEffectOnTheNextRequest(t *testing.T) {
 		req := httptest.NewRequest(http.MethodDelete, "/api/services/webapp", nil)
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
-		authMiddleware(db, cfg, okHandler()).ServeHTTP(rec, req)
+		authMiddleware(db, cfg, newLoginThrottle(), okHandler()).ServeHTTP(rec, req)
 		return rec.Code
 	}
 	if probeDelete() != http.StatusOK {

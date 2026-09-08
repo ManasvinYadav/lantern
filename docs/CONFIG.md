@@ -8,7 +8,7 @@ Lantern relies entirely on Environment Variables.
 |---|---|---|
 | `LANTERN_PORT` | `7654` | The port the HTTP server binds to. |
 | `LANTERN_DB_PATH` | `/data/lantern.db` | Absolute or relative path to the SQLite DB file. |
-| `LANTERN_RETENTION_DAYS` | `30` | The number of days to keep status records before pruning them. |
+| `LANTERN_RETENTION_DAYS` | `30` | The number of days to keep status records before pruning them. Must be at least 1 — `0` would delete every row on the next hourly sweep, so `0` and negatives are refused (with a log line) in favour of the default. |
 
 ## Automation & Health
 
@@ -83,7 +83,7 @@ services:
       - socket-proxy
 
   lantern:
-    image: ghcr.io/manasvinyadav/lantern:v0.70.1
+    image: ghcr.io/manasvinyadav/lantern:v0.71.0
     container_name: lantern
     restart: unless-stopped
     ports:
@@ -165,7 +165,7 @@ To secure the write and administrative endpoints, set one of the following:
 |---|---|
 | `LANTERN_AUTH_TOKEN` | Installation-wide bearer token. Passed via `Authorization: Bearer <TOKEN>`. Highly recommended for API clients pushing status. Authenticates as **admin**, never owner — see [Users & roles](#users--roles). |
 | `LANTERN_AUTH_USER` | Username for the first account. Seeds the store on first boot; also accepted as HTTP Basic Auth. |
-| `LANTERN_AUTH_PASS` | Password for it. Used in conjunction with `LANTERN_AUTH_USER`. |
+| `LANTERN_AUTH_PASS` | Password for it. **Required whenever `LANTERN_AUTH_USER` is set** — Lantern refuses to start with a username and no password, because an empty stored password compares equal to an empty submitted one and would authenticate any caller as owner. |
 
 ### Users & roles
 
@@ -350,6 +350,7 @@ the rows rather than leaving them.
 | Variable | Default | Description |
 |---|---|---|
 | `LANTERN_WS_ALLOWED_ORIGINS` | *(empty)* | Comma-separated origins allowed to open a WebSocket, in addition to the dashboard's own host. Empty means same-host only. |
+| `LANTERN_ALLOWED_ORIGINS` | *(empty)* | Comma-separated origins allowed to call the **gated** API cross-origin. Empty means same-origin only. The anonymous surface (`/api/public/*`, `/api/badge/*`, `/metrics`) is always readable from any origin. |
 | `LANTERN_FRAME_ANCESTORS` | `'self'` | The CSP `frame-ancestors` source list. Set this to embed the dashboard in an iframe on another origin. |
 
 WebSocket handshakes are accepted from the dashboard's own host, from anything
@@ -358,6 +359,24 @@ header at all — browsers always send one, so an absent header means a script o
 a CLI rather than a cross-site page. Before v0.61.0 every origin was accepted,
 which let any website a user visited open a socket to their Lantern and read the
 live service feed.
+
+Cross-origin API access follows the same shape, and as of v0.71.0 so does its
+default. Lantern previously sent `Access-Control-Allow-Origin: *` on every
+route. On an install with no credentials configured — the documented default —
+that let any page the operator happened to visit read and drive their Lantern
+from the browser: the service inventory, container metadata, monitor config,
+`DELETE`. Cookies were never the issue (`SameSite=Strict` stops those, and an
+install with no credentials has no cookie to send); the API simply answered
+everyone.
+
+The wildcard now applies only to the surface that exists to be read from
+elsewhere — the status-page API, the embeddable badge and `/metrics`. To reach
+the gated API from another origin, name it:
+
+```yaml
+environment:
+  - LANTERN_ALLOWED_ORIGINS=https://home.example.com
+```
 
 Framing follows the same shape. The dashboard sets `frame-ancestors 'self'` and
 `X-Frame-Options: SAMEORIGIN`, so it can be embedded on its own origin but not

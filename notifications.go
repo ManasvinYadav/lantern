@@ -78,6 +78,71 @@ func quietHoursActive(db *sql.DB, now time.Time) (active bool, mode string) {
 	return active, s.Mode
 }
 
+// downEdgeWasMuted reports whether the alert for the outage that is ending
+// right now was dropped by quiet-hours "mute".
+//
+// shouldNotify is a pure function of the last two rows in status_events: it
+// knows an alert *fired*, never whether one was *delivered*. So a service that
+// went down inside a mute window and recovered outside it produced exactly one
+// message — "✅ Recovered" — for an outage nobody was ever told about. Worse,
+// the down edge cannot fire again for the same episode, so the information was
+// simply gone.
+//
+// Rather than record delivery, this re-derives it: the alert fired on the
+// second consecutive "down" of the episode, and quietHoursActive is a pure
+// function of the schedule and an instant, so asking it about that instant
+// answers the question from data already on disk.
+//
+// Called only on a recovery edge. Returns false when the episode cannot be
+// located within the lookback, which errs toward telling the operator.
+func downEdgeWasMuted(db *sql.DB, serviceName string) bool {
+	const lookback = 200
+
+	rows, err := db.Query(
+		`SELECT status, timestamp FROM status_events
+		 WHERE service_name = ? ORDER BY id DESC LIMIT ?`, serviceName, lookback)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+
+	// Newest first. Row 0 is the recovery just inserted by ingestStatusEvent;
+	// the rows after it, while they say "down", are this outage.
+	var downTimes []time.Time
+	seenRecovery := false
+	for rows.Next() {
+		var status, ts string
+		if err := rows.Scan(&status, &ts); err != nil {
+			return false
+		}
+		if !seenRecovery {
+			seenRecovery = true // skip the recovery row itself
+			continue
+		}
+		if status != "down" {
+			break // start of the episode reached
+		}
+		t, err := time.Parse(time.RFC3339, ts)
+		if err != nil {
+			return false
+		}
+		downTimes = append(downTimes, t)
+	}
+	if err := rows.Err(); err != nil {
+		return false
+	}
+
+	// downTimes is newest-first; the alert fired on the second-oldest, which
+	// is the second consecutive down chronologically.
+	if len(downTimes) < 2 {
+		return false
+	}
+	edge := downTimes[len(downTimes)-2]
+
+	active, mode := quietHoursActive(db, edge)
+	return active && mode == "mute"
+}
+
 func queueDigestEvent(db *sql.DB, serviceName, oldStatus, newStatus, message string, ts time.Time) {
 	if _, err := db.Exec(
 		`INSERT INTO notification_digest_queue (service_name, old_status, new_status, message, occurred_at) VALUES (?,?,?,?,?)`,

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -90,6 +91,17 @@ const (
 	certStatusCritical = "critical"
 	certStatusExpired  = "expired"
 )
+
+// certDaysRemaining converts an expiry instant into whole days from now,
+// rounding *down* so that anything already past reads as at least -1.
+//
+// int() on its own truncates toward zero, so a certificate that expired eight
+// hours ago gave -0.33 -> 0 and certStatusFor called it "critical" rather than
+// "expired": the service was degraded instead of down for the whole first day
+// after expiry, which is the day every browser is already refusing it.
+func certDaysRemaining(expiry time.Time) int {
+	return int(math.Floor(time.Until(expiry).Hours() / 24))
+}
 
 // certStatusFor classifies how much validity a certificate has left.
 //
@@ -188,7 +200,7 @@ func (p *monitorPool) worker() {
 		latencyMs := time.Since(start).Milliseconds()
 
 		if certExpiry != nil {
-			daysLeft := int(time.Until(*certExpiry).Hours() / 24)
+			daysLeft := certDaysRemaining(*certExpiry)
 			on := certExpiry.Format("2006-01-02")
 
 			switch certStatusFor(daysLeft) {

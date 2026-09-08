@@ -3895,7 +3895,12 @@
       setButtonLoading(btn, spinner, true);
       if (label) label.textContent = setup ? 'Enabling\u2026' : 'Updating\u2026';
       try {
-        const res = await fetch('/api/auth/credentials', {
+        // authFetch: /api/auth/credentials is a protected endpoint, and
+        // first-time setup on a LANTERN_AUTH_TOKEN install is specifically
+        // required to prove the admin token (see handlePutCredentials) — a
+        // bare fetch is refused by the middleware before the handler runs, so
+        // "enable sign-in" could not be completed from the UI at all.
+        const res = await authFetch('/api/auth/credentials', {
           method: 'PUT',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
@@ -3954,6 +3959,12 @@
       try {
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
       } catch (e) { /* revoke locally regardless */ }
+      // The admin bearer token is a credential too, and it outlived the
+      // session it was signed out of: on a shared browser the next person to
+      // open the dashboard was still a full admin via authFetch.
+      localStorage.removeItem('lantern_admin_token');
+      const tokenInput = document.getElementById('adminTokenInput');
+      if (tokenInput) tokenInput.value = '';
       updateSessionChrome();
       showLoginGate();
     }
@@ -4662,9 +4673,37 @@
 
         const btnBackupDb = document.getElementById('btnBackupDb');
         if (btnBackupDb) {
-          btnBackupDb.addEventListener('click', () => {
-            window.open(API.backup, '_blank');
+          // Fetched rather than window.open'd: a new tab cannot carry the
+          // Authorization header, so on a token-mode install the old version
+          // opened a tab reading "Unauthorized" while this toast claimed the
+          // backup was running — the worst possible pairing for a backup
+          // button. A viewer got the same, from the role gate.
+          btnBackupDb.addEventListener('click', async () => {
             showToast('Preparing database backup…', 'info');
+            btnBackupDb.disabled = true;
+            try {
+              const res = await authFetch(API.backup);
+              if (!res.ok) {
+                showToast(res.status === 403
+                  ? 'Your role does not permit downloading a backup.'
+                  : `Backup failed (HTTP ${res.status}).`, 'error');
+                return;
+              }
+              const url = URL.createObjectURL(await res.blob());
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `lantern-backup-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.db`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(url);
+              showToast('Backup downloaded.', 'success');
+            } catch (e) {
+              showToast('Backup failed — see the console for details.', 'error');
+              console.error('backup failed:', e);
+            } finally {
+              btnBackupDb.disabled = false;
+            }
           });
         }
       }
@@ -4799,6 +4838,27 @@
       const usersTab = document.getElementById('settingsTab-users');
       if (usersTab) usersTab.hidden = !isOwner;
       if (isOwner) loadUsers();
+
+      // A viewer may read the dashboard and change their own password, and
+      // nothing else — the middleware refuses the rest. Only the Users tab
+      // was ever hidden, so a viewer was shown webhook, monitor and branding
+      // forms whose every button answers 403, and a Download Backup button
+      // that cannot work. Hide the tabs they cannot use rather than let them
+      // discover it one red toast at a time. This is chrome, not the gate:
+      // roleAllows in the middleware is the boundary.
+      const isViewer = authState.required && authState.role === 'viewer';
+      for (const tab of ['alerts', 'monitors']) {
+        const el = document.getElementById('settingsTab-' + tab);
+        if (el) el.hidden = isViewer;
+      }
+      const backupBtn = document.getElementById('btnBackupDb');
+      if (backupBtn) backupBtn.hidden = isViewer;
+      // Branding and the announcement composer live in the General panel
+      // alongside things a viewer may read, so they are hidden individually.
+      for (const id of ['brandingForm', 'announcementForm']) {
+        const el = document.getElementById(id);
+        if (el) el.hidden = isViewer;
+      }
     }
 
     // minutesToTimeInput / timeInputToMinutes convert between the API's
@@ -5207,7 +5267,9 @@
       const box = document.getElementById('webhookDeliveryLog');
       if (!box) return;
       try {
-        const res = await fetch(API.webhookDeliveries + '?limit=20');
+        // authFetch: the delivery log is admin-only now — its `error` column
+        // is written from a failed webhook POST.
+        const res = await authFetch(API.webhookDeliveries + '?limit=20');
         if (!res.ok) throw new Error('Failed to load delivery log');
         const rows = await res.json();
         if (!rows || rows.length === 0) {
@@ -5230,7 +5292,12 @@
       closeDrawer('settingsDrawerOverlay');
     }
 
+    // Guards Save Webhooks against committing a failed read. See the catch
+    // in loadWebhookSettings.
+    let webhooksLoaded = false;
+
     async function loadWebhookSettings() {
+      webhooksLoaded = false;
       const channels = ['discord', 'telegram', 'gotify', 'generic'];
       channels.forEach(ch => {
         const input = document.getElementById(`wh-${ch}`);
@@ -5245,9 +5312,15 @@
       if (statusEl) statusEl.innerText = '';
 
       try {
-        const res = await fetch('/api/webhooks');
+        // authFetch, not fetch: on a LANTERN_AUTH_TOKEN install this GET is
+        // admin-only, so a bare fetch 401'd, the catch below swallowed it, and
+        // the four inputs were left blank — one click on Save Webhooks then
+        // wrote those blanks over every configured URL. Same for a viewer,
+        // whose role 403s here.
+        const res = await authFetch('/api/webhooks');
         if (!res.ok) throw new Error('Failed to load webhook configurations');
         const data = await res.json();
+        webhooksLoaded = true;
         channels.forEach(ch => {
           const info = data[ch] || { configured: false, url: '', source: 'none' };
           const input = document.getElementById(`wh-${ch}`);
@@ -5261,7 +5334,23 @@
         renderWebhookSummary(data, channels);
       } catch (err) {
         console.error('Error loading webhooks:', err);
+        // Say so, and make the blanks uncommittable. A silent failure here
+        // reads as "no webhooks configured", which is the one interpretation
+        // that destroys data on the next save.
+        channels.forEach(ch => {
+          const badge = document.getElementById(`badge-${ch}`);
+          if (badge) {
+            badge.className = 'badge-source none';
+            badge.innerText = 'ERROR';
+          }
+        });
+        if (statusEl) {
+          statusEl.innerText = 'Could not read the current webhooks — saving is disabled so the stored URLs are not overwritten.';
+        }
       }
+      // Set either way: the button stays disabled unless the load succeeded.
+      const saveBtn = document.getElementById('btnSaveWebhooks');
+      if (saveBtn) saveBtn.disabled = !webhooksLoaded;
     }
 
     // The settings drawer only launches the dialog now, so it carries a
@@ -6098,7 +6187,10 @@
       metaBody.innerHTML = '<div style="grid-column:1/-1; color:var(--text-muted); font-size:12px;">Loading metadata...</div>';
 
       try {
-        const res = await fetch(API.metadata(name));
+        // authFetch: /metadata is now a protected endpoint (it returns the
+        // container image, internal IP, published ports and host mounts), so
+        // a bare fetch would 401 on a token-mode install.
+        const res = await authFetch(API.metadata(name));
         if (!res.ok) throw new Error('Failed to load metadata');
         const meta = await res.json();
 
@@ -6353,7 +6445,9 @@
       const list = document.getElementById('activityLogList');
       list.innerHTML = '<div style="color:var(--text-muted); font-size:13px;">Loading activity...</div>';
       try {
-        const res = await fetch(API.activity + '?limit=75');
+        // authFetch: the activity feed is a protected endpoint now — check
+        // messages embed the internal hosts a monitor probed.
+        const res = await authFetch(API.activity + '?limit=75');
         if (!res.ok) throw new Error('Failed to load activity log');
         const events = await res.json();
 

@@ -324,9 +324,11 @@ Container and host metadata plus Lantern's own telemetry for one service: image,
 health, container IP, network, published ports, mounts, restart count, total events
 recorded, and last-seen time.
 
-**Requires auth once configured.** There is no public equivalent — the anonymous
+**Requires auth.** There is no public equivalent — the anonymous
 `/api/public/services/{name}/metadata` route was removed in v0.60.0 because it exposed
-container IPs, published ports and host filesystem mount paths.
+container IPs, published ports and host filesystem mount paths. Until v0.71.0 the gated
+route was itself reachable anonymously on a `LANTERN_AUTH_TOKEN` install, and by any
+per-service API token; it is now treated as the container-internals read it is.
 
 ---
 
@@ -379,6 +381,10 @@ curl -X PUT http://localhost:7654/api/services/db/group \
 ## `GET /api/activity?limit=`
 A merged, timestamp-sorted feed of every status change and webhook delivery attempt across
 all services. `limit` defaults to `50`, capped at `200`.
+
+**Requires auth**, and is refused to per-service API tokens: it spans every service, and
+check messages embed the internal hosts a monitor probed. A **viewer** may read it — it
+is the dashboard's own feed. Anonymous on a token-mode install before v0.71.0.
 
 ---
 
@@ -457,6 +463,12 @@ curl -X POST http://localhost:7654/api/webhooks/test \
 ## `GET /api/webhooks/deliveries`
 Returns the webhook delivery log — every attempt, successful or failed, with the HTTP
 status and error text. Useful for confirming whether an alert actually went out.
+
+**Admin only**, on the same terms as `GET /api/webhooks`: before v0.71.0 a failed
+delivery recorded the transport error verbatim, and Go stamps the full request URL into
+it — so this route served the Discord or Telegram webhook URL, credential and all, to a
+viewer, to any scoped token, and anonymously in token mode. Errors are redacted to the
+operation and cause now, and the route is gated with the rest of `/api/webhooks`.
 
 ---
 

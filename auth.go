@@ -452,12 +452,49 @@ func authExemptPath(p string) bool {
 	return true // static shell
 }
 
+// scopedTokenAllows reports whether a per-service API token issued for
+// serviceName may make this request at all.
+//
+// It is an allow-list, deliberately. The routes a scoped token legitimately
+// needs are small and enumerable: report a status for its own service, and
+// read or drive its own service's per-service routes. Everything else — the
+// installation-wide banner, the global diagnostics list, another service's
+// anything — is refused here rather than in each handler, so a route added
+// later is closed until someone opens it on purpose.
+//
+// The service segment is compared against r.URL.Path, which net/http has
+// already percent-decoded, and mux's {name} matches a single segment, so
+// parts[3] is exactly the {name} the handler will see.
+func scopedTokenAllows(serviceName string, r *http.Request) bool {
+	path := r.URL.Path
+
+	// POST /api/status and POST /api/diagnostics carry the service in the body
+	// rather than the path; each handler compares it against this same scope.
+	// Only POST: the matching GETs list every service's rows, which is exactly
+	// what a per-service credential should not see.
+	if path == "/api/status" || path == "/api/diagnostics" {
+		return r.Method == http.MethodPost
+	}
+
+	// /api/services/{name} and everything under it, for this service only.
+	if strings.HasPrefix(path, "/api/services/") {
+		parts := strings.Split(path, "/")
+		// ["", "api", "services", "{name}", ...]
+		if len(parts) < 4 || parts[3] == "" {
+			return false
+		}
+		return parts[3] == serviceName
+	}
+
+	return false
+}
+
 // authMiddleware resolves a request to admin, service-scoped, or anonymous.
 //
 // Order is cheapest-and-commonest first: the browser's session cookie, then
 // the Bearer tokens that scripts and CI use, then Basic Auth. Every
 // credential comparison is constant-time or bcrypt; none uses ==.
-func authMiddleware(db *sql.DB, cfg *Config, next http.Handler) http.Handler {
+func authMiddleware(db *sql.DB, cfg *Config, throttle *loginThrottle, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if authExemptPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
@@ -510,6 +547,18 @@ func authMiddleware(db *sql.DB, cfg *Config, next http.Handler) http.Handler {
 					writeError(w, http.StatusForbidden, "token not permitted for this endpoint")
 					return
 				}
+				// isAdminOnlyEndpoint is an explicit deny-list, so every route
+				// it forgot was reachable by any scoped token: DELETE
+				// /api/services/{other} wiped another service outright, and
+				// POST /api/banner spoke for the whole installation on the
+				// public status page. Nine handlers re-checked the scope by
+				// hand and the destructive one did not, which is what a
+				// per-handler check eventually costs. Allow-list the routes a
+				// scoped token may reach instead, once, here.
+				if !scopedTokenAllows(serviceName, r) {
+					writeError(w, http.StatusForbidden, "token not scoped for this endpoint")
+					return
+				}
 				ctx := context.WithValue(r.Context(), scopedServiceKey, serviceName)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -518,7 +567,19 @@ func authMiddleware(db *sql.DB, cfg *Config, next http.Handler) http.Handler {
 
 		// 3. Basic Auth, validated against the store once it is seeded and
 		//    against the env pair otherwise, so curl -u keeps working.
+		//
+		//    Throttled and audited on the same terms as POST /api/auth/login.
+		//    Without this the lockout was trivially sidestepped: the throttle
+		//    only ever guarded the login route, so `curl -u admin:guess` against
+		//    any gated endpoint could try passwords at full speed, forever, and
+		//    left nothing in the audit log to show for it.
 		if user, pass, ok := r.BasicAuth(); ok {
+			if blocked, wait := throttle.blocked(r); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+				writeError(w, http.StatusTooManyRequests,
+					"Too many failed attempts. Try again in "+wait.Round(time.Second).String()+".")
+				return
+			}
 			valid := false
 			role := roleOwner // the env pair predates roles and ran everything
 			if authRequired() {
@@ -527,9 +588,18 @@ func authMiddleware(db *sql.DB, cfg *Config, next http.Handler) http.Handler {
 				if valid {
 					role = r2
 				}
-			} else if cfg.AuthEnabled {
+			} else if cfg.AuthEnabled && cfg.AuthPass != "" {
+				// AuthPass is guaranteed non-empty by loadConfig; the check is
+				// repeated because an empty one here compares equal to an empty
+				// submitted password and yields the owner role.
 				valid = subtle.ConstantTimeCompare([]byte(user), []byte(cfg.AuthUser)) == 1 &&
 					subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.AuthPass)) == 1
+			}
+			if !valid {
+				throttle.fail(r)
+				recordAuditAs(db, user, throttleKey(r), "login", "", false, "invalid credentials (basic auth)")
+			} else {
+				throttle.succeed(r)
 			}
 			if valid {
 				if !roleAllows(role, r) {
