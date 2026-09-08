@@ -1,14 +1,14 @@
 # API Reference
 
-Lantern discovers local Docker containers natively, and additionally accepts push-based
-heartbeats and runs optional active monitors. All three write to the same
-`status_events` table, so history, uptime, and incidents behave identically regardless
-of where a check came from. Below is a comprehensive list of endpoints. See also
-`GET /api/docs`, a live reference page generated from the actual route table.
+Lantern discovers local Docker containers, accepts pushed heartbeats, and runs active
+monitors. All three write to the same `status_events` table, so history, uptime and
+incidents work the same regardless of where a check came from. Every endpoint is below.
+There's also `GET /api/docs`, a live reference page generated from the route table
+itself.
 
 > **Note**: Once `LANTERN_AUTH_TOKEN` or `LANTERN_AUTH_USER`/`LANTERN_AUTH_PASS` is set,
-> mutating and administrative routes require auth — not just `POST`. That includes three
-> `GET` routes whose responses are themselves sensitive: `GET /api/backup` (the whole
+> writes and admin routes require auth, and not just the `POST`s. Three `GET` routes are
+> in there too, because their responses are sensitive: `GET /api/backup` (the whole
 > database), `GET /api/webhooks` (webhook URLs, which *are* credentials), and both
 > endpoints under `/api/services/{name}/docker/*` (container internals and log content).
 > Pass a token as `Authorization: Bearer <TOKEN>`, or sign in for a session cookie.
@@ -19,14 +19,13 @@ of where a check came from. Below is a comprehensive list of endpoints. See also
 
 ## Authentication
 
-Lantern supports three credentials, checked in this order: a session cookie, a bearer
-token, then HTTP Basic Auth. Sessions exist because a browser's `WebSocket` constructor
-cannot send an `Authorization` header, so header-only auth would leave the dashboard
-falling back to polling.
+Three credentials, checked in this order: a session cookie, a bearer token, then HTTP
+Basic Auth. Sessions exist because a browser's `WebSocket` constructor can't send an
+`Authorization` header, and header-only auth would leave the dashboard polling.
 
 ### `GET /api/auth/session`
-Reports whether sign-in is required and who you currently are. Always open — the SPA calls
-it before deciding whether to render the login wall.
+Reports whether sign-in is required and who you are. Always open, since the dashboard
+calls it before deciding whether to show the login wall.
 
 ```bash
 curl -s http://localhost:7654/api/auth/session
@@ -43,13 +42,13 @@ curl -s http://localhost:7654/api/auth/session
 }
 ```
 
-- `auth_required` — at least one enabled account exists, so the login gate is active.
-- `role` — `owner`, `admin` or `viewer`; present only when authenticated. The dashboard
-  uses it to hide controls the caller cannot use. It is a convenience, never the gate —
-  that is enforced in the auth middleware before any handler runs.
-- `token_mode` — only `LANTERN_AUTH_TOKEN` is configured; there is no password to type and
+- `auth_required`: at least one enabled account exists, so the login gate is active.
+- `role`: `owner`, `admin` or `viewer`, present only when authenticated. The dashboard
+  uses it to hide controls the caller can't use. It's a convenience, not the gate; that
+  runs in the auth middleware before any handler.
+- `token_mode`: only `LANTERN_AUTH_TOKEN` is configured; there is no password to type and
   no login wall is shown.
-- `can_setup` — no accounts exist yet, so first-time setup is offered.
+- `can_setup`: no accounts exist yet, so first-time setup is offered.
 
 ### `POST /api/auth/login`
 Exchanges a username and password for an `HttpOnly`, `SameSite=Strict` session cookie.
@@ -72,9 +71,9 @@ curl -sc cookies.txt -X POST http://localhost:7654/api/auth/login \
   -d '{"username": "admin", "password": "your-password", "totp": "123456"}'
 ```
 
-A wrong code is a `401` — and counts against the lockout — but still carries
-`totp_required`, so a client can tell "check your authenticator" apart from
-"check your password".
+A wrong code is a `401` and counts against the lockout, but it still carries
+`totp_required`, so a client can tell "check your authenticator" apart from "check your
+password".
 
 ### `GET|POST|PUT|DELETE /api/auth/totp`
 Two-factor enrolment for the **caller's own account**. Every role may use these.
@@ -84,7 +83,7 @@ Two-factor enrolment for the **caller's own account**. Every role may use these.
 | `GET` | Reports `{enabled, pending, bypassed}`. Never returns the secret of an enrolled account. |
 | `POST` | Starts enrolment: returns `secret` and a scannable `otpauth_uri`. Does **not** enable anything. |
 | `PUT` | Confirms with `{"code": "123456"}` and switches 2FA on. A wrong code is a `401`. |
-| `DELETE` | Turns it off. Requires `{"password": "...", "code": "123456"}` — a session alone is not enough. |
+| `DELETE` | Turns it off. Needs `{"password": "...", "code": "123456"}`; a session alone isn't enough. |
 
 `bypassed: true` means `LANTERN_DISABLE_TOTP` is set on the server, so no
 account is asked for a code regardless of enrolment.
@@ -119,7 +118,7 @@ Scoped per-service API tokens. Admin or owner; a scoped token cannot reach these
 { "id": "8804fcbe62222f9c", "service_name": "backup-job", "label": "nightly-cron",
   "created_at": "2026-09-08T03:36:19Z",
   "token": "38efa988…926b",
-  "note": "Copy this now — it is stored hashed and cannot be shown again." }
+  "note": "Copy this now. It is stored hashed and cannot be shown again." }
 ```
 
 `GET` lists them without the token, with `last_used_at` where the token has been
@@ -130,15 +129,15 @@ own service, plus `/api/services/<that service>/…`, and nothing else.
 Revokes the current session and clears the cookie.
 
 ### `PUT /api/auth/credentials`
-Changes **your own** username and/or password. Requires a signed-in session — not merely a
-credential. A caller holding only `LANTERN_AUTH_TOKEN` has no account to change; managing
-accounts is `/api/admin/users`, and letting a machine credential rewrite a person's
-password is exactly what that route refuses.
+Changes **your own** username or password. Needs a signed-in session, not just any
+credential. A caller holding only `LANTERN_AUTH_TOKEN` has no account to change, and
+account management lives at `/api/admin/users`, which refuses that credential anyway.
 
 `current_password` is required and verified whenever accounts already exist, so a borrowed
 session cannot silently change the password. A successful change revokes **your** sessions
-and issues a fresh one to the calling browser — your other devices are signed out, yours is
-not, and nobody else's session is touched. New passwords must be at least 8 characters.
+and issues a fresh one to the calling browser, so your other devices are signed out and
+this one isn't. Nobody else's session is touched. New passwords must be at least 8
+characters.
 Renaming carries your sessions with you.
 
 ```bash
@@ -147,16 +146,16 @@ curl -b cookies.txt -X PUT http://localhost:7654/api/auth/credentials \
   -d '{"current_password": "old-password", "new_password": "new-password"}'
 ```
 
-When no accounts exist at all, this performs first-time setup without a current password,
-creating the **owner** — it is how you turn sign-in on from a dashboard that is currently
-open. If `LANTERN_AUTH_TOKEN` is set, that setup path additionally requires the token.
+When no accounts exist at all, this does first-time setup without a current password and
+creates the **owner**. That's how you turn sign-in on from a dashboard that's currently
+open. If `LANTERN_AUTH_TOKEN` is set, the setup path also requires the token.
 
 ### `GET|POST /api/admin/users`, `PUT|DELETE /api/admin/users/{username}`
 
 Account management. **Owner-only**, and refused entirely on an install with no credentials
-— such an install is wide open by design, so without that guard any passer-by could POST
+at all. Such an install is wide open, so without that guard any passer-by could POST
 themselves an owner and lock the real operator out. Scoped API tokens and the
-`LANTERN_AUTH_TOKEN` bearer credential are both refused here too.
+`LANTERN_AUTH_TOKEN` bearer credential are refused here too.
 
 ```bash
 # List
@@ -167,7 +166,7 @@ curl -b cookies.txt -X POST http://localhost:7654/api/admin/users \
   -H "Content-Type: application/json" \
   -d '{"username": "looker", "password": "at-least-8-chars", "role": "viewer"}'
 
-# Change role, disable, or reset a password — omitted fields are left alone
+# Change role, disable, or reset a password. Omitted fields are left alone.
 curl -b cookies.txt -X PUT http://localhost:7654/api/admin/users/looker \
   -H "Content-Type: application/json" -d '{"role": "admin"}'
 
@@ -182,9 +181,9 @@ curl -b cookies.txt -X DELETE http://localhost:7654/api/admin/users/looker
 ]
 ```
 
-Roles are `owner`, `admin` and `viewer` — see
-[Users & roles](CONFIG.md#users--roles) for what each may do. Usernames are unique
-case-insensitively and at most 64 characters; passwords at least 8.
+Roles are `owner`, `admin` and `viewer`. See [Users & roles](CONFIG.md#users--roles) for
+what each can do. Usernames are unique case-insensitively and at most 64 characters.
+Passwords at least 8.
 
 `409` is returned when a change would strand the install: the last enabled owner cannot be
 deleted, disabled or demoted, and you cannot delete the account you are signed in as.
@@ -212,8 +211,8 @@ curl -X POST http://localhost:7654/api/status \
 
 **Parameters:**
 - `service_name` (string, required): The unique identifier for your service. At most
-  128 characters, and may not contain a slash or a control character — it is used as a
-  URL path segment, a Prometheus label and badge text. An invalid name is a `400`.
+  128 characters, and no slashes or control characters, since the name is used as a URL
+  path segment, a Prometheus label and badge text. An invalid name is a `400`.
 - `status` (string, required): `up`, `down`, or `degraded`.
 - `message` (string, optional): A short description of the current status.
 - `latency_ms` (integer, optional): How long your own check took, in milliseconds. Omitted, `null`, or negative values are recorded as `0`.
@@ -268,13 +267,13 @@ curl -s http://localhost:7654/api/services
 - `history` is the **live heartbeat window**: the last 30 individual checks, oldest
   first. A service with fewer than 30 recorded checks is left-padded with placeholder
   beats of `{"status": "empty"}` so the array is always exactly 30 entries long.
-- `latency_ms` is how long that specific check took. Beats produced by the Docker
-  poller share one measurement per polling cycle — it is the cost of the daemon query
-  for that batch, not a per-container probe time.
+- `latency_ms` is how long that check took. Beats from the Docker poller share one
+  measurement per cycle: the cost of the daemon query for that batch, not a per-container
+  probe time.
 - `uptime_percent` is the ratio across the heartbeat window: `up ÷ non-empty beats`.
   Padding beats are excluded from both sides, so a service with 3 recorded checks is
-  scored out of 3, not out of 30. This is **not** a 30-day figure — use `uptime_30d`
-  for that.
+  scored out of 3, not out of 30. This is **not** a 30-day figure. Use `uptime_30d` for
+  that.
 - `uptime_7d` and `uptime_30d` remain time-window averages over the retained history.
 - `monitor_type` is `""` for discovered or pushed services, or `http`/`tcp`/`ping` when
   an active monitor is configured.
@@ -360,9 +359,9 @@ curl -s "http://localhost:7654/api/diagnostics?limit=5"
 ---
 
 ## `DELETE /api/services/{name}`
-Removes Lantern's record of a service: status history, diagnostics, maintenance state and
-windows, group assignment, active monitor, and any scoped API tokens — all in one
-transaction. Returns `404` for an unknown service.
+Removes Lantern's record of a service in one transaction: status history, diagnostics,
+maintenance state and windows, group assignment, active monitor, dependency edges,
+rollups, and any scoped API tokens. `404` for an unknown service.
 
 This deletes Lantern's *record*, not the service itself. A container that Docker discovery
 can still see re-registers on the next poll.
@@ -390,11 +389,11 @@ Container and host metadata plus Lantern's own telemetry for one service: image,
 health, container IP, network, published ports, mounts, restart count, total events
 recorded, and last-seen time.
 
-**Requires auth.** There is no public equivalent — the anonymous
+**Requires auth.** There's no public equivalent. The anonymous
 `/api/public/services/{name}/metadata` route was removed in v0.60.0 because it exposed
-container IPs, published ports and host filesystem mount paths. Until v0.71.0 the gated
-route was itself reachable anonymously on a `LANTERN_AUTH_TOKEN` install, and by any
-per-service API token; it is now treated as the container-internals read it is.
+container IPs, published ports and host mount paths. Until v0.71.0 the gated route was
+itself reachable anonymously on a `LANTERN_AUTH_TOKEN` install, and by any per-service API
+token. It's now gated like the container-internals read it is.
 
 ---
 
@@ -426,9 +425,9 @@ has none until the first retention pass runs.
 ---
 
 ## `GET /api/dependencies`, `GET|PUT /api/services/{name}/dependency`
-Parent/child alert suppression. A service's outage alert is dropped while its
-parent — or any ancestor — is already down; the outage is still recorded, still
-shown, and still counted against uptime.
+Parent/child alert suppression. A service's outage alert is dropped while its parent, or
+any ancestor, is already down. The outage is still recorded, still shown, and still counted
+against uptime.
 
 `PUT` takes `{"parent": "router"}`, or `{"parent": ""}` to clear it. A parent
 that would close a loop, directly or through the chain, is refused with `409`.
@@ -485,9 +484,9 @@ curl -X PUT http://localhost:7654/api/services/db/group \
 A merged, timestamp-sorted feed of every status change and webhook delivery attempt across
 all services. `limit` defaults to `50`, capped at `200`.
 
-**Requires auth**, and is refused to per-service API tokens: it spans every service, and
-check messages embed the internal hosts a monitor probed. A **viewer** may read it — it
-is the dashboard's own feed. Anonymous on a token-mode install before v0.71.0.
+**Requires auth**, and refused to per-service API tokens: it spans every service, and
+check messages embed the internal hosts a monitor probed. A **viewer** can read it, since
+it's the dashboard's own feed. Anonymous on a token-mode install before v0.71.0.
 
 ---
 
@@ -564,14 +563,14 @@ curl -X POST http://localhost:7654/api/webhooks/test \
 ---
 
 ## `GET /api/webhooks/deliveries`
-Returns the webhook delivery log — every attempt, successful or failed, with the HTTP
-status and error text. Useful for confirming whether an alert actually went out.
+The webhook delivery log: every attempt, successful or failed, with the HTTP status and
+error text. Useful for confirming whether an alert actually went out.
 
-**Admin only**, on the same terms as `GET /api/webhooks`: before v0.71.0 a failed
-delivery recorded the transport error verbatim, and Go stamps the full request URL into
-it — so this route served the Discord or Telegram webhook URL, credential and all, to a
-viewer, to any scoped token, and anonymously in token mode. Errors are redacted to the
-operation and cause now, and the route is gated with the rest of `/api/webhooks`.
+**Admin only**, on the same terms as `GET /api/webhooks`. Before v0.71.0 a failed delivery
+recorded the transport error verbatim, and Go stamps the full request URL into that, so
+this route served the Discord or Telegram webhook URL, credential and all, to a viewer, to
+any scoped token, and anonymously in token mode. Errors are redacted to the operation and
+cause now, and the route is gated with the rest of `/api/webhooks`.
 
 ---
 
@@ -613,16 +612,16 @@ which is what the public status page reads. Unset fields are omitted.
 { "title": "Acme Status", "logo_url": "https://acme.example/logo.svg", "accent_color": "#7c5cff" }
 ```
 
-`PUT` is **admin-only** — a per-service scoped API token gets `403`, since branding
-is not scoped to any one service. Validation: `title` at most 60 characters;
+`PUT` is **admin-only**. A per-service scoped API token gets `403`, since branding isn't
+scoped to any one service. Validation: `title` at most 60 characters;
 `logo_url` must be an `http`/`https` URL with a host (a `javascript:` or `data:`
 URI is rejected, because this value is written into an `<img src>`);
 `accent_color` must be a `#rgb` or `#rrggbb` hex color. Send a field as `""` to
-clear it. The accent is only a default — a visitor who has picked their own accent
-keeps it. Changes are recorded in the audit log.
+clear it. The accent is only a default; a visitor who has picked their own keeps it.
+Changes are recorded in the audit log.
 
-Custom domains are a reverse-proxy concern, not application state: point a hostname
-at Lantern and serve `/status` from it — see [Custom Domains](CUSTOM_DOMAIN.md).
+Custom domains are a reverse-proxy concern, not application state. Point a hostname at
+Lantern and serve `/status` from it. See [Custom Domains](CUSTOM_DOMAIN.md).
 
 The CSP is `img-src 'self' data:` plus the origin of the configured `logo_url`,
 and nothing else, so an externally-hosted logo loads without opening the page to
@@ -637,8 +636,8 @@ Reads or sets the global quiet-hours window for notifications.
 { "enabled": true, "start_minute": 1320, "end_minute": 480, "mode": "digest" }
 ```
 
-Minutes are 0-1439, UTC, from midnight — so `1320`/`480` is 22:00-08:00, wrapping
-past midnight. `mode` is `mute` (alerts inside the window are dropped) or `digest`
+Minutes are 0-1439, UTC, from midnight, so `1320`/`480` is 22:00-08:00, wrapping past
+midnight. `mode` is `mute` (alerts inside the window are dropped) or `digest`
 (alerts are queued and sent as one combined message per channel when the window
 closes). `start_minute == end_minute` or `enabled: false` means never active.
 Admin-only; scoped tokens get `403`.
@@ -666,9 +665,8 @@ Admin-only; scoped tokens get `403`.
 
 `actor` is the signed-in username, `token:<service>` for a per-service scoped token, or
 `admin` for the `LANTERN_AUTH_TOKEN` bearer credential, which names no account. Entries
-survive the deletion of whatever they name — removing a service, or the account that did
-it, does not erase the record that it happened. Readable by admins and owners; a viewer
-gets `403`.
+survive whatever they name. Removing a service, or the account that removed it, doesn't
+erase the record that it happened. Readable by admins and owners; a viewer gets `403`.
 
 ---
 
@@ -734,9 +732,9 @@ curl -s http://localhost:7654/metrics
 ```
 
 **Metrics exported:**
-- `lantern_service_status{service,group}` — `1` if up, else `0`.
-- `lantern_service_uptime_ratio{service,range="7d"|"30d"}` — 0–1.
-- `lantern_incident_count{service}` — distinct down/degraded incidents in the last 30 days.
+- `lantern_service_status{service,group}`: `1` if up, else `0`.
+- `lantern_service_uptime_ratio{service,range="7d"|"30d"}`: 0–1.
+- `lantern_incident_count{service}`: distinct down/degraded incidents in the last 30 days.
 
 ---
 
@@ -744,9 +742,9 @@ curl -s http://localhost:7654/metrics
 Downloads a consistent database snapshot (`VACUUM INTO`), safe to fetch even under
 concurrent writes.
 
-**Requires auth.** The snapshot contains the bcrypt admin credential hash, session token
-hashes, per-service API tokens, and saved webhook URLs — treat the downloaded file as a
-secret. See [Backup & Restore](BACKUP.md).
+**Requires auth.** The snapshot holds the bcrypt credential hashes, session token hashes,
+per-service API tokens and saved webhook URLs. Treat the downloaded file as a secret. See
+[Backup & Restore](BACKUP.md).
 
 ```bash
 curl -o lantern-backup.db http://localhost:7654/api/backup \
@@ -764,8 +762,8 @@ Downloads a service's full retained status history.
 
 Streams live updates. Two message types are emitted per event, in this order:
 
-**1. `heartbeat`** — a lightweight per-check delta, so the dashboard can slide one new
-beat into the heartbeat bar without re-parsing a full payload:
+**1. `heartbeat`**, a small per-check delta so the dashboard can slide one new beat into
+the bar without re-parsing a full payload:
 
 ```json
 {
@@ -783,27 +781,27 @@ beat into the heartbeat bar without re-parsing a full payload:
 }
 ```
 
-**2. `status_update`** — the same shape as one `GET /api/services` entry, under a
-`service` key.
+**2. `status_update`**, the same shape as one `GET /api/services` entry, under a `service`
+key.
 
-The ordering is deliberate: `heartbeat` arrives first so the client can update the bar
-incrementally before the fuller snapshot lands. Clients whose send buffer is full have
-frames dropped rather than blocking ingestion, and recover on the next update.
+Order matters: `heartbeat` arrives first so the client can update the bar incrementally
+before the fuller snapshot lands. A client whose send buffer is full has frames dropped
+rather than blocking ingestion, and catches up on the next update.
 
 ### `GET /api/public/ws`
 
 The unauthenticated socket that drives the public `/status` page. As of v0.60.0 it runs on a
 **separate hub** from `/ws` rather than sharing one, and carries strictly less:
 
-- only `status_update` frames — no `heartbeat` deltas,
-- and no `history` array.
+- only `status_update` frames, no `heartbeat` deltas
+- no `history` array
 
 Each frame's `service` object holds `service_name`, `status`, `message`, `timestamp`,
 `last_seen`, `stale`, `maintenance`, `group_name`, `uptime_7d`, `uptime_30d`,
 `uptime_percent`, `monitor_type`, and `source`.
 
 Before v0.60.0 both paths were registered to the same hub, so the session gate on `/ws`
-achieved nothing — an anonymous client could open `/api/public/ws` and receive byte-identical
+achieved nothing. An anonymous client could open `/api/public/ws` and get byte-identical
 broadcasts.
 
 ---

@@ -1,12 +1,12 @@
 # Custom domains for the status page
 
-Lantern has no domain setting. Serving the public status page at
-`status.example.com` is a reverse-proxy job, and treating it as application
-state would only duplicate — badly — what the proxy already does well.
+Lantern has no domain setting. Serving the public status page at `status.example.com` is
+a reverse-proxy job, and putting it in application state would only duplicate what the
+proxy already does better.
 
-What Lantern *does* own is the branding on that page: the name, logo, and
-default accent colour, set under **Settings → General → Branding** or via
-[`PUT /api/branding`](API.md). Those follow whatever hostname you point at it.
+What Lantern owns is the branding on that page: the name, logo and default accent, under
+**Settings → General → Branding** or [`PUT /api/branding`](API.md). Those follow whatever
+hostname you point at it.
 
 ## The proxy
 
@@ -33,7 +33,7 @@ server {
         proxy_set_header Host              $host;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # WebSocket upgrade — without these the live feed silently falls back
+        # WebSocket upgrade. Without these the live feed quietly falls back
         # to polling.
         proxy_http_version 1.1;
         proxy_set_header Upgrade    $http_upgrade;
@@ -59,11 +59,10 @@ status.example.com {
 }
 ```
 
-This is defence in depth, not the primary control: `/api/public/*` is
-unauthenticated by design, and every other route is gated once you have set
-credentials under **Settings → Account & Security**. Set credentials either
-way — an unauthenticated Lantern reachable from the internet is an open
-dashboard, proxy rules or not.
+This is defence in depth, not the primary control. `/api/public/*` is anonymous anyway,
+and every other route is gated once you set credentials under **Settings → Account &
+Security**. Set them either way. A Lantern with no sign-in that's reachable from the
+internet is an open dashboard, proxy rules or not.
 
 ## Things that change behind a proxy
 
@@ -72,20 +71,25 @@ dashboard, proxy rules or not.
   learns from its own TLS connection or from this header. Omit it and sign-in
   works but the cookie is sent over plain HTTP too.
 
-- **The login throttle sees the proxy, not the visitor.** Failed logins are
-  rate-limited per source address, keyed on the actual TCP peer rather than
-  `X-Forwarded-For` — a header any caller can set freely, which would make the
-  limit trivial to sidestep. Behind a proxy that means all sign-in attempts
-  share one bucket. That errs on the safe side, but if the proxy itself is
-  public, put its own rate limiting in front of `/api/auth/login`.
+- **The login throttle and the audit log see the proxy** until you tell Lantern
+  otherwise. Both key on the actual TCP peer, because `X-Forwarded-For` is a header any
+  caller can set and believing it unconditionally would make the throttle pointless.
+  Behind a proxy that means every sign-in attempt shares one bucket, and every audit row
+  records the same address.
 
-- **Audit log IPs are the proxy's**, for the same reason. If you need the
-  original client address in the log, log it at the proxy.
+  Name your proxy and Lantern reads the forwarded chain instead:
 
-- **WebSockets need a matching `Host`.** The handshake is accepted when the
-  `Origin` host matches the request `Host`. Forward `Host` as above and this
-  just works. If your proxy rewrites `Host`, list the browser-visible origins
-  explicitly:
+  ```
+  LANTERN_TRUSTED_PROXIES=172.16.0.0/12
+  ```
+
+  Comma-separated CIDRs or bare IPs, empty by default. Details in
+  [Trusted proxies](CONFIG.md#trusted-proxies). Use the proxy's actual range, not
+  `0.0.0.0/0`, or you're back to a forgeable throttle key.
+
+- **WebSockets need a matching `Host`.** The handshake is accepted when the `Origin` host
+  matches the request `Host`. Forward `Host` as above and it works. If your proxy
+  rewrites `Host`, list the browser-visible origins:
 
   ```
   LANTERN_WS_ALLOWED_ORIGINS=https://status.example.com,https://dash.example.com
@@ -96,13 +100,16 @@ dashboard, proxy rules or not.
   different origin, set `LANTERN_FRAME_ANCESTORS` to a space-separated CSP
   source list, e.g. `LANTERN_FRAME_ANCESTORS="'self' https://home.example.com"`.
 
-- **A branding logo on another host is allowed automatically.** The CSP is
-  `img-src 'self' data:` plus the origin of whatever `logo_url` you configure,
-  and nothing else — so the logo loads without opening the page up to every
-  image host on the internet.
+- **A branding logo on another host works without extra config.** The CSP is
+  `img-src 'self' data:` plus the origin of whatever `logo_url` you set, and nothing
+  else, so the logo loads without opening the page to every image host on the internet.
+
+- **Cross-origin API calls need `LANTERN_ALLOWED_ORIGINS`.** Only `/api/public/*`,
+  `/api/badge/*` and `/metrics` answer any origin. If a page on another hostname calls
+  the gated API, name that origin.
 
 ## Multiple hostnames
 
-One Lantern can serve any number of hostnames; nothing in it is bound to a
-domain. The branding is global, though, so every hostname shows the same name
-and logo. Two differently-branded status pages means two Lantern instances.
+One Lantern serves as many hostnames as you like; nothing in it is bound to a domain. The
+branding is global though, so every hostname shows the same name and logo. Two
+differently-branded status pages means two instances.
