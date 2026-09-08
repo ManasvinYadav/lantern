@@ -874,6 +874,13 @@ var apiDocSections = []apiDocSection{
 		{"POST", "/api/auth/login", "Exchange username/password for a session cookie. Rate limited per client address.", `curl -X POST /api/auth/login -d '{"username":"admin","password":"..."}'`},
 		{"POST", "/api/auth/logout", "Revoke the current session.", "curl -X POST /api/auth/logout"},
 		{"PUT", "/api/auth/credentials", "Change the admin username and/or password. Verifies current_password, then revokes every session and re-issues one to the caller. 401 if current_password is wrong.", `curl -X PUT /api/auth/credentials -d '{"current_password":"...","new_username":"...","new_password":"..."}'`},
+		{"GET", "/api/auth/sessions", "Your own signed-in browsers: device, address, when it started and was last seen.", ""},
+		{"DELETE", "/api/auth/sessions", "End every session except the calling one.", "curl -X DELETE /api/auth/sessions"},
+		{"DELETE", "/api/auth/sessions/{id}", "End one of your own sessions. 404 for an id belonging to another account.", ""},
+		{"GET", "/api/auth/totp", "Your two-factor state: enabled, mid-enrolment, or bypassed by LANTERN_DISABLE_TOTP.", ""},
+		{"POST", "/api/auth/totp", "Start enrolment: returns a setup key and otpauth:// URI. Does not switch 2FA on.", "curl -X POST /api/auth/totp"},
+		{"PUT", "/api/auth/totp", "Confirm enrolment with a working code, which switches 2FA on.", `curl -X PUT /api/auth/totp -d '{"code":"123456"}'`},
+		{"DELETE", "/api/auth/totp", "Turn 2FA off. Needs the password and a current code; a session alone is not enough.", `curl -X DELETE /api/auth/totp -d '{"password":"...","code":"123456"}'`},
 	}},
 	{"Health & Meta", []apiDocRoute{
 		{"GET", "/api/health", "Service health and version, always open.", ""},
@@ -889,12 +896,23 @@ var apiDocSections = []apiDocSection{
 		{"GET", "/api/services/{name}/export?format=csv|json", "Download a service's full status history.", ""},
 		{"PUT", "/api/services/{name}/group", "Assign a service to a group. Requires auth once configured.", `curl -X PUT /api/services/db/group -d '{"group":"data"}'`},
 		{"GET", "/api/services/{name}/metadata", "Container/host metadata (ports, image, IP) plus Lantern telemetry.", ""},
-		{"GET", "/api/services/{name}/uptime?range=1h|24h|7d|30d", "Uptime %, downtime, incident count, and graph datapoints.", ""},
+		{"GET", "/api/services/{name}/uptime?range=1h|24h|7d|30d", "Uptime %, downtime, incident count, and graph datapoints. Reads raw events, so it is bounded by LANTERN_RETENTION_DAYS.", ""},
+		{"GET", "/api/services/{name}/rollups?days=N", "Hourly folded history for ranges older than raw retention keeps. days defaults to 30, capped at 730.", ""},
+		{"GET", "/api/services/{name}/dependency", "The service's configured parent, if any.", ""},
+		{"PUT", "/api/services/{name}/dependency", "Set or clear the parent whose outage suppresses this service's alert. 409 if it would close a loop.", `curl -X PUT /api/services/container/dependency -d '{"parent":"router"}'`},
 		{"GET", "/api/services/{name}/strip?hours=", "Bucketed status history for the trend bar (max 96 buckets).", ""},
 		{"GET", "/api/services/{name}/incidents?range=", "Detected down/degraded incidents with duration.", ""},
 	}},
 	{"Groups", []apiDocRoute{
 		{"GET", "/api/groups", "Every group name and its service count.", ""},
+	}},
+	{"Dependencies", []apiDocRoute{
+		{"GET", "/api/dependencies", "Every configured parent/child edge. A child's outage alert is suppressed while an ancestor is already down; the outage is still recorded and still counts against uptime.", ""},
+	}},
+	{"Service API Tokens", []apiDocRoute{
+		{"GET", "/api/admin/tokens", "Every scoped token: service, label, when created, when last used. Never the token itself.", ""},
+		{"POST", "/api/admin/tokens", "Mint a token scoped to one service. The plaintext is in this response and nowhere else — only its hash is stored.", `curl -X POST /api/admin/tokens -d '{"service_name":"backup-job","label":"nightly-cron"}'`},
+		{"DELETE", "/api/admin/tokens/{id}", "Revoke a token. Anything using it stops working immediately.", ""},
 	}},
 	{"Maintenance", []apiDocRoute{
 		{"GET", "/api/services/{name}/maintenance", "Current maintenance state for a service.", ""},
@@ -1167,6 +1185,8 @@ var serviceScopedTables = []string{
 	"api_tokens",
 	"service_alert_routes",
 	"notification_digest_queue",
+	"service_dependencies",
+	"status_rollups",
 }
 
 // handleDeleteService handles DELETE /api/services/{name}.
@@ -1221,6 +1241,16 @@ func handleDeleteService(db *sql.DB, scheduler *monitorScheduler) http.HandlerFu
 			}
 			n, _ := res.RowsAffected()
 			deleted[table] = n
+		}
+
+		// The loop above clears the deleted service's own parent edge. This
+		// clears the edges pointing *at* it, which live under a different
+		// service_name and would otherwise leave children parented to a name
+		// that no longer resolves.
+		if _, err := tx.Exec(`DELETE FROM service_dependencies WHERE parent_name = ? COLLATE NOCASE`, name); err != nil {
+			log.Printf("handleDeleteService orphan dependencies: %v", err)
+			writeError(w, http.StatusInternalServerError, "database error")
+			return
 		}
 
 		if err := tx.Commit(); err != nil {

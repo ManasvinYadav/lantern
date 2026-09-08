@@ -34,7 +34,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const version = "0.71.0"
+const version = "0.72.0"
 
 // validStatuses is the set of accepted status values for a service event.
 var validStatuses = map[string]bool{
@@ -360,6 +360,29 @@ CREATE INDEX IF NOT EXISTS idx_admin_audit_log_created
 	applyMigration(db, "ALTER TABLE active_monitors ADD COLUMN body_pattern TEXT;")
 	applyMigration(db, "ALTER TABLE active_monitors ADD COLUMN json_path TEXT;")
 	applyMigration(db, "ALTER TABLE active_monitors ADD COLUMN json_expect TEXT;")
+	// api_tokens predates any way to manage tokens from the UI: rows were
+	// inserted by hand, so they have no id to address them by, no label to
+	// tell them apart, and no record of use. See tokens.go.
+	applyMigration(db, "ALTER TABLE api_tokens ADD COLUMN token_id TEXT;")
+	applyMigration(db, "ALTER TABLE api_tokens ADD COLUMN label TEXT;")
+	applyMigration(db, "ALTER TABLE api_tokens ADD COLUMN last_used_at DATETIME;")
+	backfillTokenIDs(db)
+
+	// Parent/child alert suppression (see dependencies.go).
+	if _, err := db.Exec(dependencySchema); err != nil {
+		log.Fatalf("failed to apply dependency schema: %v", err)
+	}
+
+	// Hourly folded history, so retention stops being a hard forget
+	// (see rollup.go).
+	if _, err := db.Exec(rollupSchema); err != nil {
+		log.Fatalf("failed to apply rollup schema: %v", err)
+	}
+
+	// Two-factor enrolment (see totp.go).
+	if _, err := db.Exec(totpSchema); err != nil {
+		log.Fatalf("failed to apply totp schema: %v", err)
+	}
 
 	// Admin credentials, sessions, and the env bootstrap (see auth.go).
 	initAuth(db, cfg)
@@ -390,8 +413,22 @@ func applyMigration(db *sql.DB, stmt string) {
 	}
 }
 
-// cleanupRetention deletes rows older than RetentionDays from both tables.
+// cleanupRetention deletes rows older than RetentionDays from both tables,
+// after folding what it is about to delete into hourly rollups.
+//
+// The order matters and the two must not be separated: rollupBefore reads the
+// same window the DELETE then removes, so anything between them would be
+// history that is gone from both tables. See rollup.go.
 func cleanupRetention(db *sql.DB, cfg *Config) {
+	cutoffTime := time.Now().UTC().AddDate(0, 0, -cfg.RetentionDays)
+	if err := rollupBefore(db, cutoffTime); err != nil {
+		// Deliberately fatal to the pass, not just logged: deleting raw events
+		// whose rollup failed is the one way to lose history irrecoverably.
+		log.Printf("retention: rollup failed, skipping this pass so no history is deleted: %v", err)
+		purgeExpiredSessions(db)
+		return
+	}
+
 	cutoff := strconv.Itoa(cfg.RetentionDays)
 	queries := []string{
 		"DELETE FROM status_events   WHERE timestamp < datetime('now', '-" + cutoff + " days');",
@@ -406,6 +443,9 @@ func cleanupRetention(db *sql.DB, cfg *Config) {
 			log.Printf("retention cleanup error: %v", err)
 		}
 	}
+	// The rollups are cheap but not free, so they have a horizon of their own.
+	purgeRollupsBefore(db, time.Now().UTC().AddDate(0, 0, -rollupRetentionDays))
+
 	// Sessions expire on their own 30-day TTL rather than RetentionDays, but
 	// they ride the same janitor so there is only one scheduled sweep.
 	purgeExpiredSessions(db)
@@ -466,6 +506,19 @@ func isProtectedEndpoint(r *http.Request) bool {
 		return true
 	}
 
+	// A caller's own sessions: which devices hold one, from which IP, and the
+	// power to end any of them. Anonymous on a token-mode install would mean
+	// anyone could sign the operator out of everything.
+	if strings.HasPrefix(path, "/api/auth/sessions") {
+		return true
+	}
+
+	// Two-factor enrolment. Anonymous access here would let a passer-by on a
+	// token-mode install add their own second factor to the operator's login.
+	if strings.HasPrefix(path, "/api/auth/totp") {
+		return true
+	}
+
 	switch {
 	// Credential management. Omitted here originally, which let an anonymous
 	// caller PUT /api/auth/credentials on a token-mode deployment, perform
@@ -513,6 +566,11 @@ func isProtectedEndpoint(r *http.Request) bool {
 	case path == "/api/branding" && method != http.MethodGet:
 		return true
 	case strings.HasSuffix(path, "/monitor") && method != http.MethodGet:
+		return true
+	// Setting a parent changes which alerts get suppressed, so it is an
+	// alerting control like /alerts and /monitor. Reading the graph stays
+	// open, same as reading a group.
+	case strings.HasSuffix(path, "/dependency") && method != http.MethodGet:
 		return true
 	case strings.HasSuffix(path, "/check") && method == http.MethodPost:
 		return true
@@ -1115,60 +1173,135 @@ type webhookJob struct {
 }
 
 // webhookDispatcher runs a bounded pool of goroutines that perform outbound
-// webhook HTTP calls, so a slow or unreachable endpoint on one channel can
-// never block status ingestion or the other channels. Every attempt is
-// recorded to webhook_deliveries so failures are visible instead of silently
-// swallowed.
+// webhook HTTP calls, so a slow or unreachable endpoint can never block status
+// ingestion. Every job ends in exactly one webhook_deliveries row, so failures
+// are visible instead of silently swallowed.
+//
+// One queue per channel, not one shared queue. With a single queue, a Discord
+// endpoint that had gone away filled all 256 slots with jobs waiting on a 10s
+// timeout, and Telegram and Gotify alerts — endpoints that were perfectly
+// healthy — were dropped behind it. Channels fail independently, so they
+// queue independently.
 type webhookDispatcher struct {
-	jobs   chan webhookJob
+	// queues is keyed by channel and never written after construction, so it
+	// needs no lock.
+	queues map[string]chan webhookJob
 	client *http.Client
 	db     *sql.DB
 }
 
+// webhookQueueSize is per channel now, not shared across all of them.
 const webhookQueueSize = 256
 
-func newWebhookDispatcher(db *sql.DB, workers int) *webhookDispatcher {
+// webhookRetryBackoff is the wait before each retry; its length sets how many
+// retries there are. Deliveries are alerts, so this is deliberately short —
+// an alert that arrives two minutes late is not much better than one that
+// never arrives, and the delivery row records the failure either way.
+var webhookRetryBackoff = []time.Duration{2 * time.Second, 6 * time.Second}
+
+// newWebhookDispatcher starts workers per channel. Keep workers at 1 unless
+// ordering genuinely does not matter: alerts on a channel are delivered in the
+// order they were enqueued only while one goroutine drains that queue.
+func newWebhookDispatcher(db *sql.DB, workersPerChannel int) *webhookDispatcher {
+	if workersPerChannel < 1 {
+		workersPerChannel = 1
+	}
 	d := &webhookDispatcher{
-		jobs:   make(chan webhookJob, webhookQueueSize),
+		queues: make(map[string]chan webhookJob, len(alertChannels)),
 		client: &http.Client{Timeout: 10 * time.Second},
 		db:     db,
 	}
-	for i := 0; i < workers; i++ {
-		go d.worker()
+	for channel := range alertChannels {
+		q := make(chan webhookJob, webhookQueueSize)
+		d.queues[channel] = q
+		for i := 0; i < workersPerChannel; i++ {
+			go d.worker(q)
+		}
 	}
 	return d
 }
 
-func (d *webhookDispatcher) worker() {
-	for job := range d.jobs {
-		resp, err := d.client.Post(job.url, "application/json", bytes.NewReader(job.payload))
-		success := false
-		httpStatus := 0
-		errMsg := ""
-		if err != nil {
-			errMsg = redactURLError(err)
-			log.Printf("webhook dispatch failed: channel=%s service=%s err=%s", job.channel, job.service, errMsg)
-		} else {
-			httpStatus = resp.StatusCode
-			success = resp.StatusCode < 400
-			resp.Body.Close()
-			if !success {
-				errMsg = fmt.Sprintf("http %d", resp.StatusCode)
-				log.Printf("webhook dispatch non-2xx: channel=%s service=%s status=%d", job.channel, job.service, resp.StatusCode)
-			}
-		}
-		d.recordDelivery(job, success, httpStatus, errMsg)
+func (d *webhookDispatcher) worker(jobs chan webhookJob) {
+	for job := range jobs {
+		d.deliver(job)
 	}
 }
 
-// enqueue submits a job without blocking the caller. If the queue is full
-// (a sustained outage across many channels), the job is dropped and logged
-// rather than backing up ingestion.
+// retryableStatus reports whether an HTTP status is worth trying again.
+//
+// A 4xx other than 429 means the request itself is wrong — a revoked Discord
+// webhook, a deleted Telegram chat, a bad Gotify token. Retrying that produces
+// three identical rejections instead of one, and delays every alert queued
+// behind it on the same channel.
+func retryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= 500
+}
+
+// deliver performs one job, retrying transport failures and 5xx/429 responses
+// with a backoff. Records exactly one delivery row: the final outcome.
+func (d *webhookDispatcher) deliver(job webhookJob) {
+	var (
+		success    bool
+		httpStatus int
+		errMsg     string
+		attempts   int
+	)
+
+	for attempt := 0; attempt <= len(webhookRetryBackoff); attempt++ {
+		attempts = attempt + 1
+		// A fresh reader each attempt: the previous one is drained.
+		resp, err := d.client.Post(job.url, "application/json", bytes.NewReader(job.payload))
+		if err != nil {
+			httpStatus = 0
+			errMsg = redactURLError(err)
+			log.Printf("webhook dispatch failed: channel=%s service=%s attempt=%d err=%s",
+				job.channel, job.service, attempts, errMsg)
+		} else {
+			httpStatus = resp.StatusCode
+			// The body is drained rather than just closed so the connection
+			// returns to the keep-alive pool instead of being torn down —
+			// which matters once a channel retries against the same host.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				success = true
+				errMsg = ""
+				break
+			}
+			errMsg = fmt.Sprintf("http %d", resp.StatusCode)
+			log.Printf("webhook dispatch non-2xx: channel=%s service=%s attempt=%d status=%d",
+				job.channel, job.service, attempts, resp.StatusCode)
+			if !retryableStatus(resp.StatusCode) {
+				break
+			}
+		}
+		if attempt < len(webhookRetryBackoff) {
+			time.Sleep(webhookRetryBackoff[attempt])
+		}
+	}
+
+	if !success && attempts > 1 {
+		errMsg = fmt.Sprintf("%s (after %d attempts)", errMsg, attempts)
+	}
+	d.recordDelivery(job, success, httpStatus, errMsg)
+}
+
+// enqueue submits a job without blocking the caller. If that channel's queue
+// is full (a sustained outage on that endpoint), the job is dropped and logged
+// rather than backing up ingestion — and only that channel is affected.
 func (d *webhookDispatcher) enqueue(job webhookJob) {
+	q, ok := d.queues[job.channel]
+	if !ok {
+		// dispatchWebhooks only ever produces channels from alertChannels, so
+		// this means a channel was added to one and not the other.
+		log.Printf("webhook enqueue: no queue for channel %q, dropping job for %s", job.channel, job.service)
+		d.recordDelivery(job, false, 0, "unknown channel")
+		return
+	}
 	select {
-	case d.jobs <- job:
+	case q <- job:
 	default:
-		log.Printf("webhook queue full, dropping job: channel=%s service=%s", job.channel, job.service)
+		log.Printf("webhook queue full for channel %s, dropping job: service=%s", job.channel, job.service)
 		d.recordDelivery(job, false, 0, "delivery queue full, job dropped")
 	}
 }
@@ -1417,6 +1550,38 @@ const (
 )
 
 // handlePostStatus handles POST /api/status.
+// maxServiceNameLen bounds a service name. Generous — a Compose project plus
+// service plus replica index is comfortably under it — but bounded, because
+// the name is a primary key in nine tables, a path segment in the API, a label
+// in the Prometheus export, and the text on a badge.
+const maxServiceNameLen = 128
+
+// validateServiceName rejects names that would break something downstream.
+//
+// POST /api/status creates a service by naming it, and nothing checked the
+// name: a slash made /api/services/{name}/... unroutable so the service could
+// never be edited or deleted again, a control character corrupted the
+// Prometheus export and the SVG badge, and an unbounded name meant an
+// unbounded row in every service-scoped table.
+func validateServiceName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("service_name is required")
+	}
+	if len(name) > maxServiceNameLen {
+		return fmt.Errorf("service_name must be %d characters or fewer", maxServiceNameLen)
+	}
+	if strings.ContainsAny(name, "/\\") {
+		return errors.New("service_name may not contain a slash: it is used as a URL path segment")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("service_name may not contain control characters")
+		}
+	}
+	return nil
+}
+
 func handlePostStatus(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, hub *wsHub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req StatusEventRequest
@@ -1427,8 +1592,8 @@ func handlePostStatus(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, hu
 		req.ServiceName = strings.TrimSpace(req.ServiceName)
 		req.Status = strings.TrimSpace(strings.ToLower(req.Status))
 
-		if req.ServiceName == "" {
-			writeError(w, http.StatusBadRequest, "service_name is required")
+		if err := validateServiceName(req.ServiceName); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if !validStatuses[req.Status] {
@@ -1504,6 +1669,17 @@ func ingestStatusEvent(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, h
 				if mode == "digest" {
 					queueDigestEvent(db, serviceName, prev1, status, message, ts)
 				}
+			} else if kind == "down" && func() bool {
+				down, parent := downstreamOfOutage(db, serviceName)
+				if down {
+					log.Printf("suppressing down alert for %s: its parent %s is already down", serviceName, parent)
+				}
+				return down
+			}() {
+				// An ancestor is already down and has already alerted. The
+				// child's own outage is a consequence, not news — it still
+				// records, still shows red, still counts against its uptime.
+				// See dependencies.go.
 			} else if kind == "recovery" && downEdgeWasMuted(db, serviceName) {
 				// The outage this recovers from was muted, so announcing the
 				// recovery on its own would be the operator's only word on the
@@ -2751,6 +2927,36 @@ func setupRoutes(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, hub *ws
 	api.Handle("/admin/users", handlePostUser(db)).Methods(http.MethodPost)
 	api.Handle("/admin/users/{username}", handlePutUser(db)).Methods(http.MethodPut)
 	api.Handle("/admin/users/{username}", handleDeleteUser(db)).Methods(http.MethodDelete)
+
+	// Scoped API tokens. Under /api/admin/ so isAdminOnlyEndpoint already
+	// refuses scoped tokens (a token must never mint another) and roleAllows
+	// already refuses viewers; deliberately not owner-only, because a machine
+	// credential for one service is configuration, not account management.
+	api.Handle("/admin/tokens", handleGetAPITokens(db)).Methods(http.MethodGet)
+	api.Handle("/admin/tokens", handlePostAPIToken(db)).Methods(http.MethodPost)
+	api.Handle("/admin/tokens/{id}", handleDeleteAPIToken(db)).Methods(http.MethodDelete)
+
+	// Two-factor enrolment for the caller's own account. Every role may add a
+	// second factor to their own login, so roleAllows carves this out.
+	api.Handle("/auth/totp", handleGetTOTP(db)).Methods(http.MethodGet)
+	api.Handle("/auth/totp", handlePostTOTP(db, cfg)).Methods(http.MethodPost)
+	api.Handle("/auth/totp", handlePutTOTP(db)).Methods(http.MethodPut)
+	api.Handle("/auth/totp", handleDeleteTOTP(db)).Methods(http.MethodDelete)
+
+	// The caller's own sessions. Same carve-out, same reasoning: seeing that an
+	// old laptop still holds a session, and ending it, is self-service.
+	api.Handle("/auth/sessions", handleGetSessions(db)).Methods(http.MethodGet)
+	api.Handle("/auth/sessions", handleDeleteSession(db)).Methods(http.MethodDelete)
+	api.Handle("/auth/sessions/{id}", handleDeleteSession(db)).Methods(http.MethodDelete)
+
+	// Service dependencies: parent/child alert suppression (see dependencies.go).
+	api.Handle("/dependencies", handleGetDependencies(db)).Methods(http.MethodGet)
+	api.Handle("/services/{name}/dependency", handleGetServiceDependency(db)).Methods(http.MethodGet)
+	api.Handle("/services/{name}/dependency", handlePutServiceDependency(db)).Methods(http.MethodPut, http.MethodPost)
+
+	// Folded long-range history, for ranges older than raw retention keeps
+	// (see rollup.go).
+	api.Handle("/services/{name}/rollups", handleGetRollups(db)).Methods(http.MethodGet)
 	api.Handle("/backup", handleBackup(db)).Methods(http.MethodGet)
 	api.Handle("/groups", handleGetGroups(db)).Methods(http.MethodGet)
 
@@ -2923,7 +3129,11 @@ func gzipMiddleware(next http.Handler) http.Handler {
 // Entry point
 // ---------------------------------------------------------------------------
 
-const webhookWorkerCount = 4
+// webhookWorkersPerChannel is 1 deliberately: one goroutine draining a
+// channel's queue is what keeps that channel's alerts in the order they
+// happened. Four channels means four workers.
+const webhookWorkersPerChannel = 1
+
 const monitorWorkerCount = 4
 
 func main() {
@@ -2932,7 +3142,7 @@ func main() {
 	defer db.Close()
 
 	hub := newWSHub()
-	dispatcher := newWebhookDispatcher(db, webhookWorkerCount)
+	dispatcher := newWebhookDispatcher(db, webhookWorkersPerChannel)
 
 	monitorPool := newMonitorPool(db, cfg, dispatcher, hub, monitorWorkerCount)
 	scheduler := newMonitorScheduler(db, monitorPool)

@@ -429,47 +429,38 @@ func TestBuildConfigExportPropagatesQueryErrors(t *testing.T) {
 }
 
 // The monitor validation fields (body_pattern/json_path/json_expect) are read
-// back after the INSERT during import, since ConfigMonitor doesn't carry
-// them. That read was previously "_ = db.QueryRow(...)": a failure there
-// silently restarted the scheduler with nil fields, disabling an
-// already-configured check. Dropping body_pattern breaks only that readback
-// — the preceding INSERT (which never references these columns) still
-// succeeds — so this proves the failure is now surfaced instead of silently
-// disabling the check.
-func TestConfigImportSurfacesMonitorReadbackFailureWithoutDisablingCheck(t *testing.T) {
+// back after the upsert during import, since ConfigMonitor doesn't carry
+// them. That read was once "_ = db.QueryRow(...)": a failure there silently
+// restarted the scheduler with nil fields, disabling an already-configured
+// check. Dropping body_pattern breaks only that readback, so this proves the
+// failure still reaches the caller — now as a rolled-back 500 rather than a
+// 200 with the service left half-imported.
+func TestConfigImportSurfacesMonitorReadbackFailure(t *testing.T) {
 	db := newTestDB(t)
 	sched := newTestScheduler(db)
 	mustExec(t, db, `ALTER TABLE active_monitors DROP COLUMN body_pattern`)
 
-	payload := `{"services":[{"name":"svc","monitor":{"type":"tcp","target":"db:5432","interval_seconds":60,"enabled":true}}]}`
+	payload := `{"services":[{"name":"svc","group":"core","monitor":{"type":"tcp","target":"db:5432","interval_seconds":60,"enabled":true}}]}`
 	rec := httptest.NewRecorder()
 	handleConfigImport(db, sched)(rec, httptest.NewRequest(http.MethodPost, "/api/config/import", strings.NewReader(payload)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("import = %d (%s)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("import = %d (%s), want 500", rec.Code, rec.Body.String())
 	}
 
-	var resp struct {
-		Applied map[string]int `json:"applied"`
-		Skipped []string       `json:"skipped"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if resp.Applied["monitors"] != 1 {
-		t.Errorf("applied[monitors] = %d, want 1 — the INSERT itself does not touch body_pattern and must still succeed", resp.Applied["monitors"])
-	}
-	var found bool
-	for _, p := range resp.Skipped {
-		if strings.Contains(p, "could not read back monitor validation fields") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("skipped = %v, want an entry about the readback failure", resp.Skipped)
+	// And the group written before the failing monitor must be gone with it,
+	// which is the whole point of the transaction.
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM service_groups WHERE service_name = ?`, "svc").Scan(&n)
+	if n != 0 {
+		t.Errorf("service_groups rows for svc = %d, want 0 — the transaction should have rolled back", n)
 	}
 }
 
-func TestImportSkipsBadEntriesWithoutDiscardingGoodOnes(t *testing.T) {
+// A file with anything wrong in it is rejected whole. It used to apply the
+// valid half and list the rest under "skipped" alongside `"status":"ok"` and
+// a 200, which left the instance in a state matching neither the file nor
+// what it had before, and said it was fine.
+func TestImportRejectsTheWholeFileWhenAnyEntryIsBad(t *testing.T) {
 	db := newTestDB(t)
 	// newTestScheduler avoids newMonitorPool's live worker goroutines: this
 	// import enables a "tcp" monitor, and a real worker would call certStatusFor
@@ -484,27 +475,62 @@ func TestImportSkipsBadEntriesWithoutDiscardingGoodOnes(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	handleConfigImport(db, scheduler)(rec, httptest.NewRequest(http.MethodPost, "/api/config/import", strings.NewReader(payload)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("import = %d", rec.Code)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("import = %d (%s), want 400", rec.Code, rec.Body.String())
 	}
 
-	var resp map[string]any
+	var resp struct {
+		Problems []string `json:"problems"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if resp["skipped"] == nil {
-		t.Error("the invalid monitor was not reported as skipped")
+	if len(resp.Problems) == 0 {
+		t.Error("the invalid monitor was not reported in problems")
+	}
+
+	// Neither service is written — not even the valid one.
+	for _, name := range []string{"good", "bad"} {
+		var n int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM active_monitors WHERE service_name = ?`, name).Scan(&n)
+		if n != 0 {
+			t.Errorf("active_monitors rows for %q = %d, want 0", name, n)
+		}
+	}
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM service_groups WHERE service_name = ?`, "good").Scan(&n)
+	if n != 0 {
+		t.Error("the valid service's group was written despite the file being rejected")
+	}
+}
+
+// The other half of the contract: a clean file applies in full and reports it.
+func TestImportAppliesACleanFileInFull(t *testing.T) {
+	db := newTestDB(t)
+	scheduler := newTestScheduler(db)
+
+	payload := `{"services":[
+      {"name":"good","group":"core","monitor":{"type":"tcp","target":"db:5432","interval_seconds":60,"enabled":true}}
+    ]}`
+
+	rec := httptest.NewRecorder()
+	handleConfigImport(db, scheduler)(rec, httptest.NewRequest(http.MethodPost, "/api/config/import", strings.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Applied map[string]int `json:"applied"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Applied["monitors"] != 1 || resp.Applied["groups"] != 1 {
+		t.Errorf("applied = %v, want one monitor and one group", resp.Applied)
 	}
 
 	var target string
 	if err := db.QueryRow(`SELECT target FROM active_monitors WHERE service_name = ?`, "good").Scan(&target); err != nil {
-		t.Fatalf("the valid service was not imported: %v", err)
+		t.Fatalf("the service was not imported: %v", err)
 	}
 	if target != "db:5432" {
 		t.Errorf("target = %q, want db:5432", target)
-	}
-	var n int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM active_monitors WHERE service_name = ?`, "bad").Scan(&n)
-	if n != 0 {
-		t.Error("the invalid monitor was imported anyway")
 	}
 }
 

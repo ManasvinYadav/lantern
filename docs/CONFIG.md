@@ -338,12 +338,13 @@ broadcasts. Enabling sign-in now genuinely restricts the live feed.
 
 Per-service tokens in `api_tokens` are matched by SHA-256 hash. A row still
 holding a plaintext token is upgraded in place the first time that token is
-used, so the existing "insert a row with `sqlite3`" workflow keeps working while
-the plaintext drains out of the table.
+used, so the old "insert a row with `sqlite3`" workflow keeps working while the
+plaintext drains out of the table.
 
 The upgrade is lazy, which is the honest caveat: a token that is never used
-again stays in plaintext. If you have issued tokens you no longer use, delete
-the rows rather than leaving them.
+again stays in plaintext. As of v0.72.0 you can see exactly which those are —
+the token list in Settings → Access shows a last-used time per row — and revoke
+them. New tokens created there are never plaintext at rest.
 
 ### Origin and framing controls
 
@@ -352,6 +353,92 @@ the rows rather than leaving them.
 | `LANTERN_WS_ALLOWED_ORIGINS` | *(empty)* | Comma-separated origins allowed to open a WebSocket, in addition to the dashboard's own host. Empty means same-host only. |
 | `LANTERN_ALLOWED_ORIGINS` | *(empty)* | Comma-separated origins allowed to call the **gated** API cross-origin. Empty means same-origin only. The anonymous surface (`/api/public/*`, `/api/badge/*`, `/metrics`) is always readable from any origin. |
 | `LANTERN_FRAME_ANCESTORS` | `'self'` | The CSP `frame-ancestors` source list. Set this to embed the dashboard in an iframe on another origin. |
+| `LANTERN_TRUSTED_PROXIES` | *(empty)* | Comma-separated CIDRs or bare IPs whose `X-Forwarded-For` Lantern will believe. Empty means the header is ignored entirely. See below. |
+| `LANTERN_DISABLE_TOTP` | *(unset)* | Any non-empty value bypasses two-factor authentication for every account. The way back in after losing an authenticator. |
+
+### Trusted proxies
+
+Lantern attributes a request to an address twice: to throttle sign-in attempts,
+and to record who did what in the audit log. By default that address is the
+connection's own peer, because any client can send `X-Forwarded-For` — trusting
+it unconditionally would give every request a fresh throttle bucket, and the
+throttle would stop existing.
+
+Behind Caddy, Traefik, nginx or a Cloudflare tunnel, the peer is the proxy for
+every request. One user's failed sign-ins then lock out the whole installation,
+and every audit row records the same useless address. Name the proxy and
+Lantern will read the forwarded chain instead:
+
+```yaml
+environment:
+  # Docker bridge network, or wherever your proxy actually connects from.
+  - LANTERN_TRUSTED_PROXIES=172.16.0.0/12
+```
+
+The chain is walked **from the right** — the end the proxy appended, and the
+only end an outside caller cannot forge — discarding hops that are themselves
+trusted proxies. The first address that is not one of yours is the client;
+anything further left was supplied by the client and is ignored. `X-Real-IP` is
+read only when a trusted peer sends no `X-Forwarded-For` at all.
+
+Get the range wrong in the permissive direction and you are back to a forgeable
+throttle key, so name the proxy's actual address, not `0.0.0.0/0`.
+
+### Two-factor authentication
+
+Any account can enrol from **Settings → Access**. Enrolment is two steps: the
+setup key is issued first, and only a working six-digit code switches it on, so
+a mistyped key is found immediately rather than at the next sign-in. Turning it
+off again needs the password *and* a current code.
+
+An account with 2FA enabled **cannot authenticate over HTTP Basic Auth** —
+`curl -u` has nowhere to put a code, so accepting it would be a bypass of the
+thing you just turned on. Use a [scoped API token](#service-api-tokens) for
+scripts.
+
+There are deliberately no recovery codes. If you lose the authenticator, set
+`LANTERN_DISABLE_TOTP=1` on the process and restart: it bypasses the second
+factor for every account, and you can then remove the enrolment from the UI.
+Whoever runs Lantern already has the host, so a set of codes to store somewhere
+would be a second secret to lose.
+
+### Service API tokens
+
+A token scoped to one service. It may `POST /api/status` for that service, run
+diagnostics, and reach `/api/services/<its own service>/…` — and nothing else.
+Not the admin routes, not another service, and not the ability to mint another
+token.
+
+Create them in **Settings → Access**. The token is shown once, at creation;
+only its SHA-256 hash is stored, so there is no way to recover it afterwards —
+revoke it and issue a new one. Each row records when it was last used.
+
+Prefer these over the installation-wide `LANTERN_AUTH_TOKEN` for anything that
+only speaks for one service:
+
+```bash
+curl -X POST https://lantern.example.com/api/status \
+  -H "Authorization: Bearer $LANTERN_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"service_name":"backup-job","status":"up","message":"nightly complete"}'
+```
+
+### Service dependencies
+
+Name a service's parent in **Settings → Access**, and its outage alert is
+suppressed while that parent is already down — one alert for the router rather
+than fifteen for everything behind it.
+
+This is an alerting rule, not a status rule. The child still records the
+outage, still shows red on the dashboard, and still counts it against its own
+uptime; only the notification is dropped. The suppression walks the whole
+ancestor chain, so a container on a host that depends on a down router is
+suppressed too.
+
+One parent per service. A homelab dependency is a chain — internet, router,
+host, container — and the moment it is a set, the rule needs a policy (all
+parents? any?) that nobody wants to configure. Cycles are refused when the edge
+is written.
 
 WebSocket handshakes are accepted from the dashboard's own host, from anything
 listed in `LANTERN_WS_ALLOWED_ORIGINS`, and from clients that send no `Origin`
@@ -590,8 +677,16 @@ upserts what the file describes and never deletes anything the file omits, so it
 is safe to run against a populated instance and running it twice changes nothing
 the second time. A field still holding `__REDACTED__` is skipped rather than
 written, so re-importing a redacted export does not overwrite a working webhook
-with the placeholder. Entries that fail validation are reported in a `skipped`
-array rather than aborting the whole import.
+with the placeholder.
+
+**As of v0.72.0 it is all-or-nothing.** The whole payload is validated before
+anything is written, so a file with an unknown monitor type or an invalid target
+comes back as **400** with a `problems` array and changes nothing; the writes
+themselves then run in one transaction, so a database failure rolls back
+completely. Before this, an invalid entry was reported in a `skipped` array
+alongside `"status": "ok"` and a 200, and everything else had already been
+applied — which left the instance matching neither the file nor its previous
+state, while reporting success.
 
 ## Observability
 

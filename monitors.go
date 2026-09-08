@@ -166,7 +166,21 @@ type monitorPool struct {
 	cfg        *Config
 	dispatcher *webhookDispatcher
 	hub        *wsHub
+
+	// busy and workers drive the overflow path in enqueue. See there.
+	// baseWorkers is the count newMonitorPool started; zero means the pool was
+	// built without workers on purpose (the test scheduler does this to hold
+	// jobs without executing them), and such a pool never grows.
+	busy        atomic.Int32
+	workers     atomic.Int32
+	baseWorkers int
 }
+
+// maxMonitorWorkers caps the pool's elastic growth. A worker is idle for all
+// but the moment it is inside a socket read, so the ceiling exists to bound
+// concurrent connections against whatever is being monitored, not to save
+// memory here.
+const maxMonitorWorkers = 64
 
 func newMonitorPool(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, hub *wsHub, workers int) *monitorPool {
 	p := &monitorPool{
@@ -177,66 +191,112 @@ func newMonitorPool(db *sql.DB, cfg *Config, dispatcher *webhookDispatcher, hub 
 		dispatcher: dispatcher,
 		hub:        hub,
 	}
+	p.baseWorkers = workers
 	for i := 0; i < workers; i++ {
+		p.workers.Add(1)
 		go p.worker()
 	}
 	return p
 }
 
+// enqueue hands a check to the pool, growing it when every worker is already
+// inside a probe.
+//
+// The pool used to be four fixed workers with a 10s check timeout, which is a
+// throughput ceiling of 24 checks a minute no matter how many services are
+// configured. Twelve monitors on a 30s interval, three of them timing out,
+// already exceeds it: the healthy checks sit in the queue behind timeouts they
+// have nothing to do with, so they run late, report stale, and eventually get
+// dropped by the queue-full branch below — which reads on the dashboard as the
+// monitored services flapping, not as Lantern being oversubscribed.
+//
+// So a saturated pool grows a one-shot worker for the job that saturated it,
+// up to maxMonitorWorkers. One-shot rather than a permanent worker that idles
+// out: a burst is over in one interval, and this way there is no timer to get
+// wrong and nothing to wind back down.
 func (p *monitorPool) enqueue(job monitorCheckJob) {
+	for p.baseWorkers > 0 {
+		w := p.workers.Load()
+		if p.busy.Load() < w || w >= maxMonitorWorkers {
+			break
+		}
+		if p.workers.CompareAndSwap(w, w+1) {
+			go func() {
+				defer p.workers.Add(-1)
+				p.run(job)
+			}()
+			return
+		}
+	}
+
 	select {
 	case p.jobs <- job:
 	default:
-		log.Printf("monitor check queue full, dropping check: service=%s type=%s", job.serviceName, job.monitorType)
+		// Every worker busy and the pool already at its ceiling. Dropping is
+		// still the right move — the alternative is blocking the scheduler
+		// tick — but at maxMonitorWorkers it means the install is genuinely
+		// asking for more concurrent checks than it is configured to run.
+		log.Printf("monitor check queue full at %d workers, dropping check: service=%s type=%s",
+			p.workers.Load(), job.serviceName, job.monitorType)
 	}
 }
 
 func (p *monitorPool) worker() {
+	defer p.workers.Add(-1)
 	for job := range p.jobs {
-		// Time the probe itself. Measured around runCheck only, so the recorded
-		// latency is the network check and excludes the DB writes below.
-		start := time.Now()
-		status, message, certExpiry := p.runCheck(job)
-		latencyMs := time.Since(start).Milliseconds()
+		p.run(job)
+	}
+}
 
-		if certExpiry != nil {
-			daysLeft := certDaysRemaining(*certExpiry)
-			on := certExpiry.Format("2006-01-02")
+// run executes one check and records it. Shared by the standing workers and
+// the one-shot overflow workers enqueue starts.
+func (p *monitorPool) run(job monitorCheckJob) {
+	p.busy.Add(1)
+	defer p.busy.Add(-1)
 
-			switch certStatusFor(daysLeft) {
-			case certStatusExpired:
-				// The endpoint answered us because Lantern's own client is not
-				// strict about it, but a browser is: verification fails for
-				// real users, so this is not a healthy service.
-				status = "down"
-				message = fmt.Sprintf("%s — TLS certificate EXPIRED %d day(s) ago (%s)", message, -daysLeft, on)
-			case certStatusCritical:
-				// Days from expiry is an outage with a start date already set.
-				// Degrading here is what turns it into one alert now rather
-				// than a surprise later.
-				if status == "up" {
-					status = "degraded"
-				}
-				message = fmt.Sprintf("%s — TLS certificate expires in %d day(s) (%s)", message, daysLeft, on)
-			case certStatusWarning:
-				message = fmt.Sprintf("%s — TLS certificate expires in %d day(s) (%s)", message, daysLeft, on)
+	// Time the probe itself. Measured around runCheck only, so the recorded
+	// latency is the network check and excludes the DB writes below.
+	start := time.Now()
+	status, message, certExpiry := p.runCheck(job)
+	latencyMs := time.Since(start).Milliseconds()
+
+	if certExpiry != nil {
+		daysLeft := certDaysRemaining(*certExpiry)
+		on := certExpiry.Format("2006-01-02")
+
+		switch certStatusFor(daysLeft) {
+		case certStatusExpired:
+			// The endpoint answered us because Lantern's own client is not
+			// strict about it, but a browser is: verification fails for
+			// real users, so this is not a healthy service.
+			status = "down"
+			message = fmt.Sprintf("%s — TLS certificate EXPIRED %d day(s) ago (%s)", message, -daysLeft, on)
+		case certStatusCritical:
+			// Days from expiry is an outage with a start date already set.
+			// Degrading here is what turns it into one alert now rather
+			// than a surprise later.
+			if status == "up" {
+				status = "degraded"
 			}
+			message = fmt.Sprintf("%s — TLS certificate expires in %d day(s) (%s)", message, daysLeft, on)
+		case certStatusWarning:
+			message = fmt.Sprintf("%s — TLS certificate expires in %d day(s) (%s)", message, daysLeft, on)
 		}
+	}
 
-		ingestStatusEvent(p.db, p.cfg, p.dispatcher, p.hub, job.serviceName, status, message, time.Now().UTC(), latencyMs)
+	ingestStatusEvent(p.db, p.cfg, p.dispatcher, p.hub, job.serviceName, status, message, time.Now().UTC(), latencyMs)
 
-		if certExpiry != nil {
-			_, err := p.db.Exec(`UPDATE active_monitors SET last_checked_at = ?, cert_expiry_at = ? WHERE service_name = ?`,
-				time.Now().UTC().Format(time.RFC3339), certExpiry.UTC().Format(time.RFC3339), job.serviceName)
-			if err != nil {
-				log.Printf("failed to update last_checked_at/cert_expiry_at for %s: %v", job.serviceName, err)
-			}
-		} else {
-			_, err := p.db.Exec(`UPDATE active_monitors SET last_checked_at = ? WHERE service_name = ?`,
-				time.Now().UTC().Format(time.RFC3339), job.serviceName)
-			if err != nil {
-				log.Printf("failed to update last_checked_at for %s: %v", job.serviceName, err)
-			}
+	if certExpiry != nil {
+		_, err := p.db.Exec(`UPDATE active_monitors SET last_checked_at = ?, cert_expiry_at = ? WHERE service_name = ?`,
+			time.Now().UTC().Format(time.RFC3339), certExpiry.UTC().Format(time.RFC3339), job.serviceName)
+		if err != nil {
+			log.Printf("failed to update last_checked_at/cert_expiry_at for %s: %v", job.serviceName, err)
+		}
+	} else {
+		_, err := p.db.Exec(`UPDATE active_monitors SET last_checked_at = ? WHERE service_name = ?`,
+			time.Now().UTC().Format(time.RFC3339), job.serviceName)
+		if err != nil {
+			log.Printf("failed to update last_checked_at for %s: %v", job.serviceName, err)
 		}
 	}
 }

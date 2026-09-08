@@ -1,22 +1,36 @@
 # Lantern
 
-> ### Current release: v0.71.0 — stable since v0.60.0
+> ### Current release: v0.72.0 — stable since v0.60.0
 >
 > The REST API and database schema are considered stable. Breaking changes will come
 > with a major version bump and upgrade notes. Pinning a version tag rather than
 > `latest` is still the recommendation for anything you depend on, and
 > [backups](docs/BACKUP.md) are still a good idea.
 >
-> **v0.71.0 is a security release.** A full audit of the auth surface found, among
-> others, two bugs worth upgrading promptly for: `LANTERN_AUTH_USER` set *without*
-> `LANTERN_AUTH_PASS` authenticated any caller as **owner** while looking correctly
-> locked, and a per-service API token could delete any *other* service. Webhook URLs
-> also leaked through delivery error messages. See the
-> [changelog](CHANGELOG.md) for the full list.
+> **New in v0.72.0**, mostly things the server could already do that nothing in the
+> UI could reach: **scoped API tokens** you can actually create (Settings → Access,
+> shown once, stored hashed), **active session management** with per-device revoke,
+> **two-factor authentication** for any account, **service dependencies** so a
+> router outage stops alerting fifteen times, and **90-day and 1-year uptime** via
+> hourly rollups that survive the retention delete.
 >
-> **One upgrade note:** Lantern now refuses to start when `LANTERN_AUTH_USER` is set
-> with no `LANTERN_AUTH_PASS`, rather than serving a gate that opens for anyone. If
-> your container stops on upgrade saying so, set a password or unset the username.
+> Also fixed: config import is now all-or-nothing instead of reporting `"ok"` on a
+> half-applied file, each webhook channel gets its own queue and a retry, the
+> monitor pool grows instead of starving, and an ambiguous Docker container name is
+> refused rather than guessed. New `LANTERN_TRUSTED_PROXIES` fixes the login
+> throttle behind a reverse proxy. See the [changelog](CHANGELOG.md).
+>
+> **Upgrade notes:** nothing to do — all five features are opt-in and every fix is
+> backward compatible. Two behaviour changes worth knowing: `POST /api/config/import`
+> now answers **400** for a file it would previously have partly applied, and an
+> account with 2FA enabled can no longer authenticate over HTTP Basic Auth (use a
+> scoped API token for scripts).
+>
+> Since v0.71.0, a **security release**: `LANTERN_AUTH_USER` set *without*
+> `LANTERN_AUTH_PASS` authenticated any caller as **owner** while looking correctly
+> locked, and a per-service API token could delete any *other* service. Lantern now
+> refuses to start on the first of those — if your container stops on upgrade saying
+> so, set a password or unset the username.
 >
 > Since v0.70.0: multi-user accounts with **owner/admin/viewer** roles. An existing
 > single operator becomes the owner automatically on first boot; nothing to do on
@@ -117,7 +131,7 @@ The easiest way to get started is with Docker Compose.
 ```yaml
 services:
   lantern:
-    image: ghcr.io/manasvinyadav/lantern:v0.71.0
+    image: ghcr.io/manasvinyadav/lantern:v0.72.0
     container_name: lantern
     restart: unless-stopped
     ports:
@@ -179,7 +193,7 @@ services:
       - socket-proxy
 
   lantern:
-    image: ghcr.io/manasvinyadav/lantern:v0.71.0
+    image: ghcr.io/manasvinyadav/lantern:v0.72.0
     container_name: lantern
     restart: unless-stopped
     ports:

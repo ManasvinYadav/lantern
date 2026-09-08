@@ -556,6 +556,15 @@ func handleConfigExport(db *sql.DB) http.HandlerFunc {
 // never deletes anything the file omits. An import is therefore safe to run
 // against a populated instance, and running it twice changes nothing the second
 // time. Removing a service remains an explicit DELETE.
+//
+// All-or-nothing, in two stages. It used to write as it went and report
+// whatever failed in a "skipped" list alongside `"status": "ok"` and a 200 —
+// so a file with one bad monitor type left the instance half-configured and
+// said it was fine, and the operator had to diff the export against reality to
+// find out what actually landed. Now the whole payload is validated before
+// anything is written (a bad file is a 400 and changes nothing), and the writes
+// themselves run in one transaction (a database failure rolls back completely).
+// A 200 from here means the file applied in full.
 func handleConfigImport(db *sql.DB, scheduler *monitorScheduler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in ConfigExport
@@ -563,33 +572,57 @@ func handleConfigImport(db *sql.DB, scheduler *monitorScheduler) http.HandlerFun
 			return
 		}
 
-		applied := map[string]int{"groups": 0, "monitors": 0, "alert_routes": 0, "webhooks": 0, "maintenance": 0}
-		var problems []string
+		// --- stage 1: validate everything, write nothing -------------------
+
+		type plannedMonitor struct {
+			service  string
+			mtype    string
+			target   string
+			interval int
+			enabled  bool
+		}
+		type plannedRoute struct {
+			service  string
+			channels string
+		}
+		type plannedWebhook struct {
+			channel string
+			url     string
+		}
+
+		var (
+			problems    []string
+			groups      [][2]string // service, group
+			monitors    []plannedMonitor
+			routes      []plannedRoute
+			webhooks    []plannedWebhook
+			maintenance []string
+		)
 
 		for _, svc := range in.Services {
 			name := strings.TrimSpace(svc.Name)
 			if name == "" {
 				continue
 			}
+			if err := validateServiceName(name); err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", name, err))
+				continue
+			}
 
 			if svc.Group != "" {
-				if _, err := db.Exec(`
-INSERT INTO service_groups (service_name, group_name, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-ON CONFLICT(service_name) DO UPDATE SET group_name = excluded.group_name, updated_at = CURRENT_TIMESTAMP`,
-					name, svc.Group); err != nil {
-					problems = append(problems, fmt.Sprintf("%s: group: %v", name, err))
-				} else {
-					applied["groups"]++
-				}
+				groups = append(groups, [2]string{name, svc.Group})
 			}
 
 			if m := svc.Monitor; m != nil {
 				mtype := strings.ToLower(strings.TrimSpace(m.Type))
-				if !validMonitorTypes[mtype] {
+				switch {
+				case !validMonitorTypes[mtype]:
 					problems = append(problems, fmt.Sprintf("%s: unknown monitor type %q", name, m.Type))
-				} else if err := validateMonitorTarget(mtype, m.Target); err != nil {
-					problems = append(problems, fmt.Sprintf("%s: %v", name, err))
-				} else {
+				default:
+					if err := validateMonitorTarget(mtype, m.Target); err != nil {
+						problems = append(problems, fmt.Sprintf("%s: %v", name, err))
+						break
+					}
 					interval := m.IntervalSeconds
 					if interval < minMonitorIntervalSeconds {
 						interval = minMonitorIntervalSeconds
@@ -597,78 +630,22 @@ ON CONFLICT(service_name) DO UPDATE SET group_name = excluded.group_name, update
 					if interval > maxMonitorIntervalSeconds {
 						interval = maxMonitorIntervalSeconds
 					}
-					enabled := 0
-					if m.Enabled {
-						enabled = 1
-					}
-					if _, err := db.Exec(`
-INSERT INTO active_monitors (service_name, monitor_type, target, interval_seconds, enabled, updated_at)
-VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-ON CONFLICT(service_name) DO UPDATE SET
-    monitor_type = excluded.monitor_type, target = excluded.target,
-    interval_seconds = excluded.interval_seconds, enabled = excluded.enabled,
-    updated_at = CURRENT_TIMESTAMP`,
-						name, mtype, strings.TrimSpace(m.Target), interval, enabled); err != nil {
-						problems = append(problems, fmt.Sprintf("%s: monitor: %v", name, err))
-					} else {
-						applied["monitors"]++
-						// Reflect the change in the running scheduler, or the
-						// import would not take effect until the next restart.
-						//
-						// ConfigMonitor doesn't carry body_pattern/json_path/json_expect
-						// (like cert_expiry_at, they're derived/runtime config, not
-						// portable service config), so the INSERT above leaves them
-						// untouched. Read them back rather than passing nil here, or
-						// a service that already had one configured would have it
-						// silently stop applying in the running scheduler — the DB
-						// row would still show it configured, but checks wouldn't
-						// enforce it again until the next process restart.
-						if m.Enabled {
-							var bodyPattern, jsonPath, jsonExpect sql.NullString
-							switch err := db.QueryRow(`SELECT body_pattern, json_path, json_expect FROM active_monitors WHERE service_name = ?`, name).
-								Scan(&bodyPattern, &jsonPath, &jsonExpect); err {
-							case nil:
-								scheduler.start(name, mtype, strings.TrimSpace(m.Target), interval,
-									nullStringPtr(bodyPattern), nullStringPtr(jsonPath), nullStringPtr(jsonExpect))
-							case sql.ErrNoRows:
-								// The INSERT above just wrote this row; a missing
-								// row here would mean it was deleted concurrently.
-								// Fall back to "no check configured" rather than
-								// guessing.
-								scheduler.start(name, mtype, strings.TrimSpace(m.Target), interval, nil, nil, nil)
-							default:
-								// A real read failure (e.g. SQLITE_BUSY under
-								// concurrent writes) must not silently disable an
-								// already-configured body_pattern/json_path check
-								// by restarting the scheduler with nil fields.
-								// Surface it and leave this service's scheduler
-								// entry as it already was.
-								problems = append(problems, fmt.Sprintf("%s: could not read back monitor validation fields: %v", name, err))
-							}
-						} else {
-							scheduler.stop(name)
-						}
-					}
+					monitors = append(monitors, plannedMonitor{
+						service: name, mtype: mtype, target: strings.TrimSpace(m.Target),
+						interval: interval, enabled: m.Enabled,
+					})
 				}
 			}
 
 			if len(svc.AlertChannels) > 0 {
 				clean := dedupeSorted(parseChannels(strings.Join(svc.AlertChannels, ",")))
 				if len(clean) > 0 {
-					if _, err := db.Exec(`
-INSERT INTO service_alert_routes (service_name, channels, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-ON CONFLICT(service_name) DO UPDATE SET channels = excluded.channels, updated_at = CURRENT_TIMESTAMP`,
-						name, strings.Join(clean, ",")); err != nil {
-						problems = append(problems, fmt.Sprintf("%s: alert route: %v", name, err))
-					} else {
-						applied["alert_routes"]++
-					}
+					routes = append(routes, plannedRoute{service: name, channels: strings.Join(clean, ",")})
 				}
 			}
 
 			if svc.Maintenance {
-				setMaintenanceState(db, name, true, "restored from config import")
-				applied["maintenance"]++
+				maintenance = append(maintenance, name)
 			}
 		}
 
@@ -681,28 +658,164 @@ ON CONFLICT(service_name) DO UPDATE SET channels = excluded.channels, updated_at
 			// A redacted export carries the placeholder rather than the URL.
 			// Skipping it preserves whatever is already configured instead of
 			// overwriting a working webhook with a literal "__REDACTED__".
-			if wh.URL == redactedPlaceholder || strings.TrimSpace(wh.URL) == "" {
+			url := strings.TrimSpace(wh.URL)
+			if url == redactedPlaceholder || url == "" {
 				continue
 			}
-			if _, err := db.Exec(`
-INSERT INTO webhook_configs (channel, url) VALUES (?, ?)
-ON CONFLICT(channel) DO UPDATE SET url = excluded.url`, channel, strings.TrimSpace(wh.URL)); err != nil {
+			if err := validateWebhookURL(url); err != nil {
 				problems = append(problems, fmt.Sprintf("webhook %s: %v", channel, err))
-			} else {
-				applied["webhooks"]++
+				continue
+			}
+			webhooks = append(webhooks, plannedWebhook{channel: channel, url: url})
+		}
+
+		if len(problems) > 0 {
+			recordAudit(db, r, "config_import", "", false,
+				fmt.Sprintf("rejected: %d problem(s)", len(problems)))
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":    "the configuration file has problems; nothing was imported",
+				"problems": problems,
+			})
+			return
+		}
+
+		// --- stage 2: write it all, or none of it --------------------------
+
+		tx, err := db.Begin()
+		if err != nil {
+			log.Printf("handleConfigImport begin: %v", err)
+			writeError(w, http.StatusInternalServerError, "database error")
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		fail := func(what string, err error) bool {
+			if err == nil {
+				return false
+			}
+			log.Printf("handleConfigImport %s: %v", what, err)
+			writeError(w, http.StatusInternalServerError,
+				"the import failed partway through and was rolled back; nothing was changed")
+			return true
+		}
+
+		for _, g := range groups {
+			_, err := tx.Exec(`
+INSERT INTO service_groups (service_name, group_name, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+ON CONFLICT(service_name) DO UPDATE SET group_name = excluded.group_name, updated_at = CURRENT_TIMESTAMP`,
+				g[0], g[1])
+			if fail("group "+g[0], err) {
+				return
 			}
 		}
 
-		resp := map[string]any{"status": "ok", "applied": applied}
-		detail := fmt.Sprintf("groups=%d monitors=%d alert_routes=%d webhooks=%d maintenance=%d skipped=%d",
-			applied["groups"], applied["monitors"], applied["alert_routes"], applied["webhooks"], applied["maintenance"], len(problems))
-		recordAudit(db, r, "config_import", "", true, detail)
-		if len(problems) > 0 {
-			// Reported rather than fatal: one bad service should not discard an
-			// otherwise valid import, and the caller needs to know what was
-			// skipped.
-			resp["skipped"] = problems
+		// Scheduler restarts are collected here and applied after the commit:
+		// starting a monitor for a row that then rolls back would leave a
+		// goroutine checking a service the database has no record of.
+		type schedOp struct {
+			plannedMonitor
+			bodyPattern, jsonPath, jsonExpect *string
 		}
-		writeJSON(w, http.StatusOK, resp)
+		var schedOps []schedOp
+
+		for _, m := range monitors {
+			enabled := 0
+			if m.enabled {
+				enabled = 1
+			}
+			_, err := tx.Exec(`
+INSERT INTO active_monitors (service_name, monitor_type, target, interval_seconds, enabled, updated_at)
+VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+ON CONFLICT(service_name) DO UPDATE SET
+    monitor_type = excluded.monitor_type, target = excluded.target,
+    interval_seconds = excluded.interval_seconds, enabled = excluded.enabled,
+    updated_at = CURRENT_TIMESTAMP`,
+				m.service, m.mtype, m.target, m.interval, enabled)
+			if fail("monitor "+m.service, err) {
+				return
+			}
+
+			op := schedOp{plannedMonitor: m}
+			if m.enabled {
+				// ConfigMonitor doesn't carry body_pattern/json_path/json_expect
+				// (like cert_expiry_at, they're derived/runtime config, not
+				// portable service config), so the upsert above leaves them
+				// untouched. Read them back rather than passing nil, or a
+				// service that already had one configured would have it
+				// silently stop applying in the running scheduler.
+				var bodyPattern, jsonPath, jsonExpect sql.NullString
+				err := tx.QueryRow(`SELECT body_pattern, json_path, json_expect FROM active_monitors WHERE service_name = ?`, m.service).
+					Scan(&bodyPattern, &jsonPath, &jsonExpect)
+				switch err {
+				case nil:
+					op.bodyPattern, op.jsonPath, op.jsonExpect =
+						nullStringPtr(bodyPattern), nullStringPtr(jsonPath), nullStringPtr(jsonExpect)
+				case sql.ErrNoRows:
+					// The upsert above just wrote this row inside this same
+					// transaction, so this cannot happen; treat it as "no
+					// check configured" rather than guessing.
+				default:
+					if fail("monitor readback "+m.service, err) {
+						return
+					}
+				}
+			}
+			schedOps = append(schedOps, op)
+		}
+
+		for _, rt := range routes {
+			_, err := tx.Exec(`
+INSERT INTO service_alert_routes (service_name, channels, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+ON CONFLICT(service_name) DO UPDATE SET channels = excluded.channels, updated_at = CURRENT_TIMESTAMP`,
+				rt.service, rt.channels)
+			if fail("alert route "+rt.service, err) {
+				return
+			}
+		}
+
+		for _, wh := range webhooks {
+			_, err := tx.Exec(`
+INSERT INTO webhook_configs (channel, url) VALUES (?, ?)
+ON CONFLICT(channel) DO UPDATE SET url = excluded.url`, wh.channel, wh.url)
+			if fail("webhook "+wh.channel, err) {
+				return
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			log.Printf("handleConfigImport commit: %v", err)
+			writeError(w, http.StatusInternalServerError,
+				"the import failed to commit; nothing was changed")
+			return
+		}
+
+		// --- after the commit: side effects outside the database -----------
+
+		for _, op := range schedOps {
+			if op.enabled {
+				scheduler.start(op.service, op.mtype, op.target, op.interval,
+					op.bodyPattern, op.jsonPath, op.jsonExpect)
+			} else {
+				scheduler.stop(op.service)
+			}
+		}
+		// setMaintenanceState opens its own transaction (the flag and the
+		// window have to agree), so it runs here rather than inside ours.
+		for _, name := range maintenance {
+			setMaintenanceState(db, name, true, "restored from config import")
+		}
+
+		applied := map[string]int{
+			"groups":       len(groups),
+			"monitors":     len(monitors),
+			"alert_routes": len(routes),
+			"webhooks":     len(webhooks),
+			"maintenance":  len(maintenance),
+		}
+		recordAudit(db, r, "config_import", "", true,
+			fmt.Sprintf("groups=%d monitors=%d alert_routes=%d webhooks=%d maintenance=%d",
+				applied["groups"], applied["monitors"], applied["alert_routes"],
+				applied["webhooks"], applied["maintenance"]))
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "applied": applied})
 	}
 }

@@ -99,6 +99,13 @@ func roleAllows(role string, r *http.Request) bool {
 		if r.Method == http.MethodPut && r.URL.Path == "/api/auth/credentials" {
 			return true
 		}
+		// Same reasoning for your own sessions: seeing that an old laptop
+		// still holds one, and ending it, is self-service for every role.
+		// These handlers act only on rows belonging to the caller.
+		if strings.HasPrefix(r.URL.Path, "/api/auth/sessions") ||
+			strings.HasPrefix(r.URL.Path, "/api/auth/totp") {
+			return true
+		}
 		// Read-only, and not even read on the routes that hand back
 		// installation-wide secrets — isAdminOnlyEndpoint is already exactly
 		// that set (backup, webhook URLs, config export/import, audit log,
@@ -413,6 +420,11 @@ func handleDeleteUser(db *sql.DB) http.HandlerFunc {
 			return
 		}
 		revokeUserSessions(db, target)
+		// Or a username recreated later inherits the deleted account's second
+		// factor, which nobody still holds the authenticator for.
+		if _, err := db.Exec(`DELETE FROM user_totp WHERE username = ? COLLATE NOCASE`, target); err != nil {
+			log.Printf("users: could not clear 2FA enrolment for %q: %v", target, err)
+		}
 		recordAudit(db, r, "user_delete", target, true, "role="+curRole)
 		refreshCredentialState(db)
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "username": target})

@@ -62,6 +62,70 @@ curl -sc cookies.txt -X POST http://localhost:7654/api/auth/login \
   -d '{"username": "admin", "password": "your-password"}'
 ```
 
+If the account has two-factor authentication enabled, a request with the right
+password but no code answers **`428 Precondition Required`** with
+`{"totp_required": true}` and issues no cookie. Retry with the code:
+
+```bash
+curl -sc cookies.txt -X POST http://localhost:7654/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username": "admin", "password": "your-password", "totp": "123456"}'
+```
+
+A wrong code is a `401` — and counts against the lockout — but still carries
+`totp_required`, so a client can tell "check your authenticator" apart from
+"check your password".
+
+### `GET|POST|PUT|DELETE /api/auth/totp`
+Two-factor enrolment for the **caller's own account**. Every role may use these.
+
+| Method | Does |
+|---|---|
+| `GET` | Reports `{enabled, pending, bypassed}`. Never returns the secret of an enrolled account. |
+| `POST` | Starts enrolment: returns `secret` and a scannable `otpauth_uri`. Does **not** enable anything. |
+| `PUT` | Confirms with `{"code": "123456"}` and switches 2FA on. A wrong code is a `401`. |
+| `DELETE` | Turns it off. Requires `{"password": "...", "code": "123456"}` — a session alone is not enough. |
+
+`bypassed: true` means `LANTERN_DISABLE_TOTP` is set on the server, so no
+account is asked for a code regardless of enrolment.
+
+An account with 2FA enabled cannot authenticate over HTTP Basic Auth; that
+combination answers `401` with an explanation. Use a scoped API token instead.
+
+### `GET|DELETE /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`
+The caller's own sessions. Every role may use these; they never touch another
+account's rows.
+
+`GET` returns one entry per signed-in browser:
+
+```json
+[{ "id": "8804fcbe62222f9c", "current": true, "created_at": 1788838579,
+   "expires_at": 1791430579, "last_seen_at": 1788838579,
+   "user_agent": "Firefox on macOS", "ip": "192.168.1.40" }]
+```
+
+`DELETE /api/auth/sessions` ends every session *except* the calling one and
+returns `{"revoked": n}`. `DELETE /api/auth/sessions/{id}` ends one; an id
+belonging to another account answers `404`.
+
+### `GET|POST /api/admin/tokens`, `DELETE /api/admin/tokens/{id}`
+Scoped per-service API tokens. Admin or owner; a scoped token cannot reach these
+(it must never mint another), and a viewer cannot either.
+
+`POST` takes `{"service_name": "backup-job", "label": "nightly-cron"}` and is the
+**only** time the token is readable:
+
+```json
+{ "id": "8804fcbe62222f9c", "service_name": "backup-job", "label": "nightly-cron",
+  "created_at": "2026-09-08T03:36:19Z",
+  "token": "38efa988…926b",
+  "note": "Copy this now — it is stored hashed and cannot be shown again." }
+```
+
+`GET` lists them without the token, with `last_used_at` where the token has been
+used. A token authorises `POST /api/status` and `POST /api/diagnostics` for its
+own service, plus `/api/services/<that service>/…`, and nothing else.
+
 ### `POST /api/auth/logout`
 Revokes the current session and clears the cookie.
 
@@ -147,7 +211,9 @@ curl -X POST http://localhost:7654/api/status \
 ```
 
 **Parameters:**
-- `service_name` (string, required): The unique identifier for your service.
+- `service_name` (string, required): The unique identifier for your service. At most
+  128 characters, and may not contain a slash or a control character — it is used as a
+  URL path segment, a Prometheus label and badge text. An invalid name is a `400`.
 - `status` (string, required): `up`, `down`, or `degraded`.
 - `message` (string, optional): A short description of the current status.
 - `latency_ms` (integer, optional): How long your own check took, in milliseconds. Omitted, `null`, or negative values are recorded as `0`.
@@ -335,6 +401,43 @@ per-service API token; it is now treated as the container-internals read it is.
 ## `GET /api/services/{name}/uptime?range=1h|24h|7d|30d`
 Uptime percentage, total downtime in minutes, incident count, and graph datapoints for the
 requested window. Time spent under a maintenance window is excluded from downtime.
+
+Reads raw `status_events`, so it can only answer for as long as
+`LANTERN_RETENTION_DAYS` keeps them. For longer ranges, see rollups below.
+
+---
+
+## `GET /api/services/{name}/rollups?days=N`
+Hourly folded history, for ranges older than raw retention keeps. `days` defaults
+to `30` and is capped at 730.
+
+Each point is one hour: counts by outcome, an average latency, and the uptime
+percentage that follows from them. These are written by the retention janitor
+immediately before it deletes the raw events they summarise, so a fresh install
+has none until the first retention pass runs.
+
+```json
+{ "service_name": "nginx", "days": 90, "points": [
+  { "hour_start": "2026-06-01T08:00:00Z", "up_count": 358, "down_count": 2,
+    "degraded_count": 0, "other_count": 0, "avg_latency_ms": 41, "uptime_pct": 99.44 }
+]}
+```
+
+---
+
+## `GET /api/dependencies`, `GET|PUT /api/services/{name}/dependency`
+Parent/child alert suppression. A service's outage alert is dropped while its
+parent — or any ancestor — is already down; the outage is still recorded, still
+shown, and still counted against uptime.
+
+`PUT` takes `{"parent": "router"}`, or `{"parent": ""}` to clear it. A parent
+that would close a loop, directly or through the chain, is refused with `409`.
+Reading is open to any signed-in role; writing is an alerting control, gated
+like `/alerts` and `/monitor`.
+
+```json
+{ "service_name": "container", "parent": "router" }
+```
 
 ---
 
@@ -600,12 +703,25 @@ curl -o lantern-config.json http://localhost:7654/api/config/export \
 Applies an exported configuration. Requires auth. Additive and idempotent: it
 upserts what the file describes and never deletes what the file omits. Fields
 still holding `__REDACTED__` are skipped, so a redacted export can be re-imported
-without clobbering live credentials. Invalid entries come back in `skipped`
-rather than failing the whole import.
+without clobbering live credentials.
+
+**All-or-nothing as of v0.72.0.** The payload is validated in full before
+anything is written, and the writes then run in one transaction. A `200` means
+every entry applied:
 
 ```json
 { "status": "ok", "applied": { "groups": 3, "monitors": 2, "alert_routes": 1, "webhooks": 0, "maintenance": 0 } }
 ```
+
+A file with anything wrong in it is a **`400`**, and nothing is written:
+
+```json
+{ "error": "the configuration file has problems; nothing was imported",
+  "problems": ["api: unknown monitor type \"telepathy\""] }
+```
+
+Before v0.72.0 that second case was a `200` with `"status": "ok"` and a
+`skipped` array, with the valid half already applied.
 
 ---
 

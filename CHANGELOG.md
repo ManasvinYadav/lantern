@@ -9,6 +9,156 @@ good idea.
 
 ---
 
+## v0.72.0 — Tokens, sessions, 2FA, dependencies and long-range history
+
+Five features and six fixes. The features are the ones the v0.71.0 audit kept
+running into: things the server could already do that nothing in the UI could
+reach, and one thing it could not do at all.
+
+### Added
+
+- **Scoped API token management.** Per-service tokens have existed since Phase 2,
+  but nothing could create one — the documented procedure was to open the SQLite
+  file with `sqlite3` and insert a row by hand, and once tokens started being
+  stored as SHA-256, to hash the value yourself first. A credential nobody can
+  mint is a credential nobody uses, which pushed people toward the
+  installation-wide `LANTERN_AUTH_TOKEN` for jobs that only ever speak for one
+  service.
+
+  Settings → Access now lists, creates and revokes them. The token is shown
+  exactly once, at creation; only its hash is stored. Each row records when it
+  was last used, so a token nothing has touched in a year is visible as such.
+
+  `GET/POST /api/admin/tokens`, `DELETE /api/admin/tokens/{id}`. Under
+  `/api/admin/`, so a scoped token cannot mint another one and a viewer cannot
+  reach them at all.
+
+- **Active session management.** Every browser signed in as you, with its user
+  agent, its address, when it started and when it was last seen — and a button
+  to end any of them, or all the others at once. Self-service for every role,
+  including a viewer: these routes only ever act on the caller's own rows.
+
+  `GET /api/auth/sessions`, `DELETE /api/auth/sessions[/{id}]`.
+
+- **Two-factor authentication (TOTP).** A code from an authenticator app in
+  addition to the password, per account. Enrolment is two steps on purpose —
+  the secret is issued first and only a working code switches it on — so a
+  mistyped setup key is found now rather than at the next sign-in. Turning it
+  back off needs the password *and* a current code, because a borrowed session
+  is exactly what the second factor exists to stop.
+
+  HTTP Basic Auth is refused for an enrolled account: it has nowhere to put a
+  six-digit code, so accepting it would be a documented bypass. Scripts against
+  a 2FA-protected install should use a scoped API token.
+
+  Lost your authenticator? `LANTERN_DISABLE_TOTP=1` on the process bypasses it
+  for every account. There are deliberately no recovery codes — whoever runs
+  Lantern already has the host, and a set of codes to store somewhere is a
+  second secret to lose.
+
+  `GET/POST/PUT/DELETE /api/auth/totp`.
+
+- **Service dependencies.** When the router goes down, everything behind it
+  goes down, and Lantern used to say so fifteen times. Name a service's parent,
+  and its outage alert is suppressed while that parent is already down. The
+  child still records the outage, still shows red, and still counts it against
+  its own uptime — this changes who gets told, not what is recorded.
+
+  The suppression walks the whole ancestor chain, not just the immediate
+  parent: if the router is down and the host that depends on it is down too, a
+  container on that host is still suppressed. Cycles are refused when the edge
+  is written.
+
+  `GET /api/dependencies`, `GET/PUT /api/services/{name}/dependency`.
+
+- **Retention rollups, and 90-day and 1-year uptime.** Retention used to be a
+  straight delete: past `LANTERN_RETENTION_DAYS`, a service's history was gone,
+  and with it any way to answer "what was our uptime last quarter". Keeping the
+  raw rows is not an option — a service checked every 10 seconds writes 260k
+  rows a month.
+
+  So before the delete, each hour is folded into one row: counts by outcome
+  plus a latency average, about 1/360th of the rows. The raw events still
+  disappear on schedule; what survives is the shape of them, for two years. The
+  service drawer gains **90d** and **1y** ranges that read from it.
+
+  `GET /api/services/{name}/rollups?days=N`.
+
+### Fixed
+
+- **Config import was not transactional, and said "ok" either way.** It wrote as
+  it went and reported whatever failed in a `skipped` list alongside
+  `"status": "ok"` and a 200 — so a file with one bad monitor type left the
+  instance half-configured and called it a success, and the operator had to diff
+  the export against reality to find out what actually landed.
+
+  Import is now all-or-nothing in two stages: the whole payload is validated
+  before anything is written (a bad file is a **400** and changes nothing), and
+  the writes run in one transaction (a database failure rolls back completely).
+  A 200 from here now means the file applied in full.
+
+- **One webhook queue served all four channels, with no retry.** A Discord
+  endpoint that had gone away filled all 256 slots with jobs waiting on a 10s
+  timeout, and Telegram and Gotify alerts — endpoints that were perfectly
+  healthy — were dropped behind it.
+
+  Each channel now has its own queue and its own worker, so channels fail
+  independently. Transport errors and 5xx/429 responses are retried twice with
+  a backoff; a 4xx other than 429 is a revoked webhook, not a transient
+  failure, and is not retried. One `webhook_deliveries` row per job either way,
+  recording the final outcome.
+
+- **The monitor pool starved.** Four fixed workers and a 10s check timeout is a
+  ceiling of 24 checks a minute, no matter how many services are configured.
+  Twelve monitors on a 30s interval with three of them timing out already
+  exceeds it: the healthy checks queued behind timeouts they had nothing to do
+  with, ran late, reported stale, and were eventually dropped — which reads on
+  the dashboard as the services flapping, not as Lantern being oversubscribed.
+
+  A saturated pool now grows a worker for the check that saturated it, up to 64.
+
+- **`X-Forwarded-For` was ignored entirely, so a reverse proxy shared one
+  throttle bucket.** Keying the login throttle on `RemoteAddr` is right when
+  Lantern is exposed directly, and wrong behind Caddy or Traefik: there the
+  proxy is the peer for every request, so one user's failed logins locked out
+  the whole installation and every audit row recorded the same useless address.
+  v0.71.0 made this more pointed by throttling Basic Auth too.
+
+  New `LANTERN_TRUSTED_PROXIES` (comma-separated CIDRs or bare IPs, empty by
+  default). When the immediate peer is one of them, the forwarded chain is
+  walked **from the right** — the end the proxy appended, the only end an
+  outside caller cannot forge — discarding hops that are themselves trusted
+  proxies. Anything further left was supplied by the client and is not evidence.
+  Left empty, behaviour is exactly as before.
+
+- **An ambiguous container name silently picked one.** `findDockerContainer`
+  falls back to the Compose service label and then to a name prefix/suffix
+  match, and whichever container the daemon happened to list first won. Two
+  Compose projects on one host routinely both have a service called `db`, and
+  `app` suffix-matches both `web-app` and `worker-app` — and the caller of this
+  is `POST /api/services/{name}/docker/restart`.
+
+  An ambiguous tier is now an error naming the candidates, not a coin flip.
+  Exact container-name matches are unaffected: those are unique per daemon.
+
+- **Service names were unbounded and unvalidated.** `POST /api/status` creates a
+  service by naming it, and nothing checked the name. A slash made
+  `/api/services/{name}/…` unroutable, so the service could never afterwards be
+  edited or deleted; a control character corrupted the Prometheus export and the
+  SVG badge; and an unbounded name meant an unbounded row in every
+  service-scoped table. Names are now capped at 128 characters and rejected if
+  they contain a slash or a control character.
+
+### Changed
+
+- Deleting a service now also clears its dependency edge, the edges pointing at
+  it, and its rollups. Deleting a user clears their 2FA enrolment; renaming one
+  carries it across.
+- The retention janitor skips its delete entirely if the rollup pass fails, so
+  raw history is never deleted without a folded copy of it.
+
+---
+
 ## v0.71.0 — Security audit: auth, scoped tokens and secret handling
 
 A full audit of the auth surface, the API gates, the frontend and the

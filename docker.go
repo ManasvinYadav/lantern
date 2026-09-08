@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -392,36 +393,71 @@ func findDockerContainer(client *http.Client, serviceName string) (*DockerContai
 	}
 
 	target := strings.ToLower(strings.TrimSpace(serviceName))
-	// 1. Exact match against container name (stripped of leading slash)
+
+	// The tiers below get progressively looser, and the looser ones can match
+	// more than one container: two Compose projects on one host routinely both
+	// have a service called "db", and "app" suffix-matches both "web-app" and
+	// "worker-app". Whichever came first in the daemon's listing used to win,
+	// silently — and the caller of this is /docker/restart, so the cost of
+	// guessing wrong is restarting somebody else's database.
+	//
+	// So each tier collects every match and an ambiguous tier is an error
+	// naming the candidates, not a coin flip. Renaming the service to the
+	// container's actual name resolves it, and tier 1 is exact.
+	pick := func(tier string, matches []DockerContainerSummary) (*DockerContainerSummary, error) {
+		switch len(matches) {
+		case 0:
+			return nil, nil
+		case 1:
+			return &matches[0], nil
+		}
+		names := make([]string, 0, len(matches))
+		for _, c := range matches {
+			if len(c.Names) > 0 {
+				names = append(names, strings.TrimPrefix(c.Names[0], "/"))
+			} else {
+				names = append(names, c.ID)
+			}
+		}
+		sort.Strings(names)
+		return nil, fmt.Errorf("%q matches %d containers by %s (%s); rename the service to one of those container names",
+			serviceName, len(matches), tier, strings.Join(names, ", "))
+	}
+
+	// 1. Exact match against container name (stripped of leading slash).
+	// Container names are unique per daemon, so this tier cannot be ambiguous.
 	for _, c := range containers {
 		for _, name := range c.Names {
-			trimmed := strings.ToLower(strings.TrimPrefix(name, "/"))
-			if trimmed == target {
+			if strings.ToLower(strings.TrimPrefix(name, "/")) == target {
 				return &c, nil
 			}
 		}
 	}
 
 	// 2. Compose service label match (com.docker.compose.service == target)
+	var byLabel []DockerContainerSummary
 	for _, c := range containers {
-		if sName, ok := c.Labels["com.docker.compose.service"]; ok {
-			if strings.ToLower(sName) == target {
-				return &c, nil
-			}
+		if sName, ok := c.Labels["com.docker.compose.service"]; ok && strings.ToLower(sName) == target {
+			byLabel = append(byLabel, c)
 		}
+	}
+	if hit, err := pick("compose service label", byLabel); hit != nil || err != nil {
+		return hit, err
 	}
 
 	// 3. Prefix/Suffix match (e.g. "lantern_app", "media-plex")
+	var byAffix []DockerContainerSummary
 	for _, c := range containers {
 		for _, name := range c.Names {
 			trimmed := strings.ToLower(strings.TrimPrefix(name, "/"))
-			if strings.HasSuffix(trimmed, "_"+target) || strings.HasSuffix(trimmed, "-"+target) || strings.HasPrefix(trimmed, target+"_") || strings.HasPrefix(trimmed, target+"-") {
-				return &c, nil
+			if strings.HasSuffix(trimmed, "_"+target) || strings.HasSuffix(trimmed, "-"+target) ||
+				strings.HasPrefix(trimmed, target+"_") || strings.HasPrefix(trimmed, target+"-") {
+				byAffix = append(byAffix, c)
+				break
 			}
 		}
 	}
-
-	return nil, nil
+	return pick("name prefix or suffix", byAffix)
 }
 
 // parseDockerMuxLogs strips the 8-byte multiplex header if present from Docker logs.

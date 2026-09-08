@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,6 +103,16 @@ func initAuth(db *sql.DB, cfg *Config) {
 	if _, err := db.Exec(usersSchema); err != nil {
 		log.Fatalf("failed to apply users schema: %v", err)
 	}
+	// Session management (v0.72.0) needs a public id to address a session by —
+	// token_hash is the credential verifier and must not leave the server —
+	// plus the descriptive fields the "your sessions" view shows. Applied here
+	// rather than beside the other migrations in initDB because this is where
+	// the sessions table comes into existence.
+	applyMigration(db, "ALTER TABLE sessions ADD COLUMN session_id TEXT;")
+	applyMigration(db, "ALTER TABLE sessions ADD COLUMN user_agent TEXT;")
+	applyMigration(db, "ALTER TABLE sessions ADD COLUMN created_ip TEXT;")
+	applyMigration(db, "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER;")
+	backfillSessionIDs(db)
 	// Carry a pre-v0.70 single operator into `users` before anything reads it.
 	migrateLegacyCredentials(db)
 	purgeExpiredSessions(db)
@@ -159,6 +170,11 @@ func renameUser(db *sql.DB, from, to string) error {
 	if _, err := tx.Exec(`UPDATE sessions SET username = ? WHERE username = ? COLLATE NOCASE`, to, from); err != nil {
 		return err
 	}
+	// The enrolment follows the account, or renaming yourself silently turns
+	// your own second factor off.
+	if _, err := tx.Exec(`UPDATE user_totp SET username = ? WHERE username = ? COLLATE NOCASE`, to, from); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -192,8 +208,10 @@ func hashSessionToken(raw string) string {
 }
 
 // createSession mints a token, stores its hash, and returns the plaintext for
-// the cookie along with the expiry.
-func createSession(db *sql.DB, username string) (string, time.Time, error) {
+// the cookie along with the expiry. r may be nil — it only supplies the
+// descriptive fields the session-management view shows, never anything the
+// session's validity depends on.
+func createSession(db *sql.DB, username string, r *http.Request) (string, time.Time, error) {
 	buf := make([]byte, sessionTokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", time.Time{}, err
@@ -201,8 +219,24 @@ func createSession(db *sql.DB, username string) (string, time.Time, error) {
 	raw := hex.EncodeToString(buf)
 	now := time.Now()
 	exp := now.Add(sessionTTL)
-	_, err := db.Exec(`INSERT INTO sessions (token_hash, username, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		hashSessionToken(raw), username, now.Unix(), exp.Unix())
+
+	// Public id, so a client can name a session to revoke without ever being
+	// handed the hash that authenticates it.
+	sid, err := newPublicID()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+
+	var ua, ip string
+	if r != nil {
+		ua = shortUserAgent(r.Header.Get("User-Agent"))
+		ip = throttleKey(r)
+	}
+
+	_, err = db.Exec(`
+INSERT INTO sessions (token_hash, username, created_at, expires_at, session_id, user_agent, created_ip, last_seen_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashSessionToken(raw), username, now.Unix(), exp.Unix(), sid, ua, ip, now.Unix())
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -221,18 +255,27 @@ func sessionUser(db *sql.DB, r *http.Request) (string, string, bool) {
 		return "", "", false
 	}
 	var username, role string
-	var expires int64
+	var expires, lastSeen int64
 	err = db.QueryRow(`
-SELECT s.username, u.role, s.expires_at
+SELECT s.username, u.role, s.expires_at, COALESCE(s.last_seen_at, 0)
 FROM sessions s JOIN users u ON u.username = s.username COLLATE NOCASE
 WHERE s.token_hash = ? AND u.disabled = 0`,
-		hashSessionToken(c.Value)).Scan(&username, &role, &expires)
+		hashSessionToken(c.Value)).Scan(&username, &role, &expires, &lastSeen)
 	if err != nil {
 		return "", "", false
 	}
-	if time.Now().Unix() > expires {
+	now := time.Now().Unix()
+	if now > expires {
 		_, _ = db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashSessionToken(c.Value))
 		return "", "", false
+	}
+	// Coarse last-seen, for the session-management view. Written at most once
+	// a minute per session: this runs on every authenticated request, and a
+	// dashboard polls, so an unconditional UPDATE here would be a write per
+	// poll per open tab.
+	if now-lastSeen >= 60 {
+		_, _ = db.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`,
+			now, hashSessionToken(c.Value))
 	}
 	return username, role, true
 }
@@ -300,8 +343,15 @@ func lookupScopedToken(db *sql.DB, token string) (string, bool) {
 	hashed := hashSessionToken(token)
 
 	var serviceName string
+	var lastUsed sql.NullString
 	if err := db.QueryRow(
-		`SELECT service_name FROM api_tokens WHERE token = ?`, hashed).Scan(&serviceName); err == nil {
+		`SELECT service_name, last_used_at FROM api_tokens WHERE token = ?`, hashed).
+		Scan(&serviceName, &lastUsed); err == nil {
+		// So the management list can show which tokens are live and which are
+		// forgotten leftovers worth revoking. Coarse, for the same reason the
+		// session's last_seen is: this runs on every request a token makes, and
+		// a token typically belongs to something on a 10-second interval.
+		touchTokenLastUsed(db, hashed, lastUsed.String)
 		return serviceName, true
 	}
 
@@ -324,10 +374,9 @@ func lookupScopedToken(db *sql.DB, token string) (string, bool) {
 // Login throttle
 // ---------------------------------------------------------------------------
 
-// loginThrottle slows password guessing per client address. It keys on
-// RemoteAddr rather than X-Forwarded-For, which a caller can set freely and
-// would therefore make the limit trivial to sidestep. Behind a reverse proxy
-// this throttles the proxy as a whole; that is the safe direction to err.
+// loginThrottle slows password guessing per client address. See clientIP for
+// which address that is: RemoteAddr by default, and the forwarded client only
+// when the immediate peer is a configured trusted proxy.
 type loginThrottle struct {
 	mu      sync.Mutex
 	entries map[string]*throttleEntry
@@ -364,12 +413,119 @@ func newLoginThrottle() *loginThrottle {
 	return &loginThrottle{entries: make(map[string]*throttleEntry)}
 }
 
-func throttleKey(r *http.Request) string {
+// trustedProxyNets is parsed from LANTERN_TRUSTED_PROXIES, a comma-separated
+// list of CIDRs or bare IPs. Empty by default, which is the safe default:
+// X-Forwarded-For is then ignored entirely.
+//
+// It has to be opt-in. Any client can send X-Forwarded-For, so trusting it
+// unconditionally would let an attacker rotate the header and get a fresh
+// login-throttle bucket per request — the throttle would stop existing. But
+// refusing to read it ever is also wrong: behind Caddy or Traefik, RemoteAddr
+// is the proxy for every request, so one user's failed logins lock out the
+// whole installation and every audit row records the same useless address.
+//
+// The operator knows which is true of their deployment, and only they can.
+var trustedProxyNets = parseTrustedProxies(os.Getenv("LANTERN_TRUSTED_PROXIES"))
+
+// parseTrustedProxies turns the env value into networks, skipping and logging
+// anything unparseable rather than failing the boot: a typo in one entry
+// should not take the installation down, and the entries it did understand
+// still narrow the trust.
+func parseTrustedProxies(raw string) []*net.IPNet {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		// A bare IP is the common case ("my proxy is 172.18.0.2"), so accept
+		// it rather than making the operator write /32 and get it wrong.
+		if !strings.Contains(part, "/") {
+			if ip := net.ParseIP(part); ip != nil {
+				bits := 32
+				if ip.To4() == nil {
+					bits = 128
+				}
+				out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+				continue
+			}
+			log.Printf("LANTERN_TRUSTED_PROXIES: ignoring %q: not an IP or CIDR", part)
+			continue
+		}
+		_, n, err := net.ParseCIDR(part)
+		if err != nil {
+			log.Printf("LANTERN_TRUSTED_PROXIES: ignoring %q: %v", part, err)
+			continue
+		}
+		out = append(out, n)
+	}
+	if len(out) > 0 {
+		log.Printf("trusting X-Forwarded-For from %d proxy range(s)", len(out))
+	}
+	return out
+}
+
+func isTrustedProxy(ip net.IP) bool {
+	for _, n := range trustedProxyNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP returns the address to attribute a request to, for throttling and
+// for the audit log.
+//
+// Without trusted proxies configured this is just RemoteAddr. With them, the
+// X-Forwarded-For chain is walked from the right — the end the proxy appended,
+// and the only end an outside caller cannot forge — discarding hops that are
+// themselves trusted proxies. The first address that is not one of ours is the
+// client. Anything further left was supplied by the client and is not evidence.
+func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
+	peer := net.ParseIP(host)
+	if peer == nil || !isTrustedProxy(peer) {
+		return host
+	}
+
+	fwd := r.Header.Get("X-Forwarded-For")
+	if fwd == "" {
+		// A trusted proxy that forwards nothing: some setups send X-Real-IP
+		// instead, and it carries a single address with no chain to walk.
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+			if ip := net.ParseIP(real); ip != nil {
+				return ip.String()
+			}
+		}
+		return host
+	}
+
+	parts := strings.Split(fwd, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		ip := net.ParseIP(strings.TrimSpace(parts[i]))
+		if ip == nil {
+			// A garbage hop means the chain below it can no longer be
+			// attributed to anyone. Stop at the proxy we do trust.
+			return host
+		}
+		if !isTrustedProxy(ip) {
+			return ip.String()
+		}
+	}
+	// Every hop was one of our own proxies. Nothing else to attribute it to.
 	return host
+}
+
+func throttleKey(r *http.Request) string {
+	return clientIP(r)
 }
 
 // blocked reports whether the caller is locked out, and for how long.
@@ -595,6 +751,19 @@ func authMiddleware(db *sql.DB, cfg *Config, throttle *loginThrottle, next http.
 				valid = subtle.ConstantTimeCompare([]byte(user), []byte(cfg.AuthUser)) == 1 &&
 					subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.AuthPass)) == 1
 			}
+			// Basic Auth has nowhere to put a six-digit code, so an account
+			// with a second factor cannot be reached this way — otherwise
+			// `curl -u` would be a documented bypass of the very thing the
+			// user turned on. Scoped API tokens remain the way to script
+			// against a 2FA-protected install.
+			if valid && totpRequired(db, user) {
+				recordAuditAs(db, user, throttleKey(r), "login", "", false,
+					"basic auth refused: account has two-factor enabled")
+				writeError(w, http.StatusUnauthorized,
+					"This account uses two-factor authentication, which HTTP Basic Auth cannot carry. "+
+						"Sign in through the dashboard, or use a scoped API token.")
+				return
+			}
 			if !valid {
 				throttle.fail(r)
 				recordAuditAs(db, user, throttleKey(r), "login", "", false, "invalid credentials (basic auth)")
@@ -676,6 +845,9 @@ func handleGetAuthSession(db *sql.DB, cfg *Config) http.HandlerFunc {
 type loginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// TOTP is the six-digit code, sent only by accounts that have enrolled.
+	// The UI learns it is needed from the 428 this handler returns.
+	TOTP string `json:"totp"`
 }
 
 func handlePostLogin(db *sql.DB, throttle *loginThrottle) http.HandlerFunc {
@@ -703,7 +875,31 @@ func handlePostLogin(db *sql.DB, throttle *loginThrottle) http.HandlerFunc {
 			return
 		}
 
-		raw, exp, err := createSession(db, req.Username)
+		// The password is right; a second factor may still be outstanding.
+		if secret, enabled := totpSecretFor(db, req.Username); enabled && !totpDisabled {
+			if strings.TrimSpace(req.TOTP) == "" {
+				// Not a failure — the caller has not got it wrong yet, so this
+				// neither counts against the throttle nor clears it. Deliberately
+				// distinguishable from a bad password, because the alternative is
+				// a UI that cannot tell the user what to do next.
+				writeJSON(w, totpChallengeStatus, map[string]any{
+					"error":         "A two-factor code is required.",
+					"totp_required": true,
+				})
+				return
+			}
+			if !totpVerify(secret, req.TOTP) {
+				throttle.fail(r)
+				recordAuditAs(db, req.Username, throttleKey(r), "login", "", false, "invalid two-factor code")
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error":         "That code did not match.",
+					"totp_required": true,
+				})
+				return
+			}
+		}
+
+		raw, exp, err := createSession(db, req.Username, r)
 		if err != nil {
 			log.Printf("auth: could not create session: %v", err)
 			writeError(w, http.StatusInternalServerError, "Could not start a session.")
@@ -851,7 +1047,7 @@ func handlePutCredentials(db *sql.DB, cfg *Config) http.HandlerFunc {
 		revokeUserSessions(db, newUser)
 		refreshCredentialState(db)
 
-		raw, exp, err := createSession(db, newUser)
+		raw, exp, err := createSession(db, newUser, r)
 		if err != nil {
 			log.Printf("auth: could not re-issue session: %v", err)
 			clearSessionCookie(w, r)
